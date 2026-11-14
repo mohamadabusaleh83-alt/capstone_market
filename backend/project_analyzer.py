@@ -133,13 +133,6 @@ class LocalFallbackAdapter:
                     display = DISPLAY_NAMES.get(canon, key.title())
                     known_skills.append(display)
 
-        # دمج أي مهارات تم استخراجها عبر parse_skills_list
-        for _, display in parse_skills_list(description):
-            canon_k, disp = canonicalize_skill(display)
-            if canon_k and canon_k not in seen_keys:
-                seen_keys.add(canon_k)
-                known_skills.append(disp)
-
         known_skills = known_skills[:8]
 
         desc_lower = description.lower()
@@ -160,7 +153,7 @@ class LocalFallbackAdapter:
                 known_skills = ["Cybersecurity", "Networking", "Linux"]
                 suggested_category = "الأمن السيبراني والشبكات"
                 category_en = "Cybersecurity & Networks"
-            elif any(w in desc_lower for w in ["موقع", "ويب", "منصة", "متجر", "مستودع", "إدارة", "web", "dashboard"]):
+            elif any(w in desc_lower for w in ["موقع", "ويب", "منصة", "متجر", "مستودع", "مخزن", "بضائع", "إدارة", "web", "dashboard"]):
                 known_skills = ["Web Development", "UI/UX", "Database", "Backend"]
                 suggested_category = "تطوير الويب والأنظمة السحابية"
                 category_en = "Web & Cloud Systems"
@@ -369,32 +362,62 @@ class ProjectAnalyzer:
     ) -> Tuple[list, list]:
         """
         تمرير كل مهارة عبر محرك Phase 1 للتوحيد — إلزامي.
-        يضمن أن المهارات عبارة عن كلمات مفتاحية معيارية موجزة ومتوافقة مع مطابقة الطلاب.
+        يضمن أن المهارات عبارة عن كلمات مفتاحية معيارية موجزة ومتوافقة مع مطابقة الطلاب،
+        ويستبعد الجمل الإنشائية والعبارات الوصفية العشوائية.
         """
         seen: set = set()
         canonical_display_names: list = []
-        name_map: dict = {}  # raw_name_lower → display_name
+        name_map: dict = {}
 
         for skill in raw_skills:
             if not skill or not isinstance(skill, str):
                 continue
             skill_clean = skill.strip()
-            # إذا كان العنصر عبارة عن جملة طويلة (> 3 كلمات أو > 30 حرفاً) نستخرج منها المهارات المعيارية
-            if len(skill_clean.split()) > 3 or len(skill_clean) > 30:
-                extracted = parse_skills_list(skill_clean)
-                for c_k, d_n in extracted:
-                    if c_k not in seen:
-                        seen.add(c_k)
-                        canonical_display_names.append(d_n)
-                        name_map[skill_clean.lower()] = d_n
-                        name_map[d_n.lower()] = d_n
-            else:
-                canon_key, display_name = canonicalize_skill(skill_clean)
-                if canon_key and canon_key not in seen:
-                    seen.add(canon_key)
-                    canonical_display_names.append(display_name)
-                    name_map[skill_clean.lower()] = display_name
-                    name_map[display_name.lower()] = display_name
+            norm = normalize_text(skill_clean)
+            if not norm:
+                continue
+
+            # 1. إذا كانت مهارة معيارية معروفة في القاموس
+            if norm in NORMALIZED_CANONICAL_SKILLS_MAP:
+                canon = NORMALIZED_CANONICAL_SKILLS_MAP[norm]
+                disp = DISPLAY_NAMES.get(canon, skill_clean.title())
+                if canon not in seen:
+                    seen.add(canon)
+                    canonical_display_names.append(disp)
+                    name_map[skill_clean.lower()] = disp
+                    name_map[disp.lower()] = disp
+                continue
+
+            # 2. فحص الكلمات المركبة داخل النص إذا كان عنصراً طويلاً
+            found_sub = False
+            for key, canon in NORMALIZED_CANONICAL_SKILLS_MAP.items():
+                if len(key) >= 2 and f" {key} " in f" {norm} ":
+                    if canon not in seen:
+                        seen.add(canon)
+                        disp = DISPLAY_NAMES.get(canon, key.title())
+                        canonical_display_names.append(disp)
+                        name_map[skill_clean.lower()] = disp
+                        name_map[disp.lower()] = disp
+                    found_sub = True
+
+            # 3. إذا لم تكن في القاموس وليست جملة طويلة (< 3 كلمات و <= 20 حرفاً ولا تحتوي كلمات توقف)
+            if not found_sub and len(skill_clean.split()) <= 2 and len(skill_clean) <= 20:
+                arabic_stopwords = {"مشاكل", "مشكلة", "بضائع", "تلف", "نقص", "عدم", "نحتاج", "شركة", "عمل", "مشروع"}
+                if not any(w in norm.split() for w in arabic_stopwords):
+                    canon_key, display_name = canonicalize_skill(skill_clean)
+                    if canon_key and canon_key not in seen:
+                        seen.add(canon_key)
+                        canonical_display_names.append(display_name)
+                        name_map[skill_clean.lower()] = display_name
+                        name_map[display_name.lower()] = display_name
+
+        # في حال خلو المهارات بعد التنقية، توفير مهارات تأسيسية معيارية
+        if not canonical_display_names:
+            default_skills = ["Software Engineering", "UI/UX", "Database"]
+            for d in default_skills:
+                c_k, d_n = canonicalize_skill(d)
+                canonical_display_names.append(d_n)
+                name_map[d.lower()] = d_n
 
         # تحديث أسماء المهارات في التفسيرات بالأسماء الموحدة
         updated_explanations = []
