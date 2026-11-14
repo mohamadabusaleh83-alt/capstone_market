@@ -508,11 +508,13 @@ def generate_arabic_explanation(
     matched_skills: List[str],
     missing_skills: List[str],
     major_compatible: bool,
-    major_name: Optional[str] = None
+    major_name: Optional[str] = None,
+    ai_analysis: Optional[Dict[str, Any]] = None
 ) -> str:
     """
     توليد نص تفسيري احترافي وذكي باللغة العربية يشرح سبب الترشيح،
-    المهارات المتوافقة، وفرص التطوير بدون أي عبارات عامية أو عشوائية.
+    المهارات المتوافقة، وفرص التطوير بدون أي عبارات عامية أو عشوائية،
+    مع دمج تحليلات الذكاء الاصطناعي (Gemini) للمشروع إن وجدت.
     """
     matched_count = len(matched_skills)
     missing_count = len(missing_skills)
@@ -521,6 +523,14 @@ def generate_arabic_explanation(
     missing_str = "، ".join(missing_skills[:2]) if missing_skills else ""
     
     major_phrase = f"تخصصك الأكاديمي ({major_name})" if major_name else "مسارك الأكاديمي"
+
+    # استخراج رؤى إضافية من تحليل الذكاء الاصطناعي للمشروع
+    ai_context = ""
+    if ai_analysis and isinstance(ai_analysis, dict):
+        comp = ai_analysis.get("complexity_level")
+        comp_map = {"simple": "بسيط", "medium": "متوسط", "complex": "متقدم", "advanced": "متقدم جداً"}
+        if comp in comp_map:
+            ai_context = f" (مستوى المشروع: {comp_map[comp]})"
 
     if match_score >= 80.0:
         if matched_count > 0:
@@ -533,7 +543,7 @@ def generate_arabic_explanation(
             exp = f"تطابق مرتفع جداً ({match_score}%) لمشروع «{project_title}» وفقاً لتحليل الاهتمامات والتشابه الدلالي مع ملفك الأكاديمي."
             
         if missing_str:
-            exp += f" الإلمام بـ ({missing_str}) سيعزز تميزك في هذا المشروع."
+            exp += f" الإلمام بـ ({missing_str}) سيعزز تميزك في هذا المشروع{ai_context}."
         return exp
 
     elif match_score >= 60.0:
@@ -543,14 +553,14 @@ def generate_arabic_explanation(
             exp = f"تطابق جيد ({match_score}%) مع توجهات مشروع «{project_title}» استناداً إلى اهتماماتك وتخصصك الأكاديمي."
             
         if missing_str:
-            exp += f" ننصح بتعزيز مهاراتك في ({missing_str}) لضمان الجاهزية القصوى."
+            exp += f" ننصح بتعزيز مهاراتك في ({missing_str}) لضمان الجاهزية القصوى{ai_context}."
         return exp
 
     else:
         if matched_count > 0:
             exp = f"تطابق تمهيدي ({match_score}%). يغطي ملفك بعض متطلبات «{project_title}» مثل ({matched_str})"
             if missing_str:
-                exp += f"، لكن المشروع يتطلب تعزيز خبرتك في ({missing_str})."
+                exp += f"، لكن المشروع يتطلب تعزيز خبرتك في ({missing_str}){ai_context}."
             else:
                 exp += "."
         else:
@@ -687,14 +697,28 @@ class AIMatchingEngine:
         )
         composite_score = round(min(100.0, max(0.0, composite_score)), 1)
 
-        # توليد الشرح العربي
+        # استخراج تحليل الذكاء الاصطناعي للمشروع إن وجد (Phase 2 Gemini Analysis)
+        raw_analysis = getattr(project, "ai_analysis", None)
+        project_ai_data = None
+        if raw_analysis:
+            if isinstance(raw_analysis, dict):
+                project_ai_data = raw_analysis
+            elif isinstance(raw_analysis, str):
+                try:
+                    import json
+                    project_ai_data = json.loads(raw_analysis)
+                except Exception:
+                    project_ai_data = None
+
+        # توليد الشرح العربي المعزز برؤى الذكاء الاصطناعي
         ai_exp = generate_arabic_explanation(
             match_score=composite_score,
             project_title=p_title,
             matched_skills=matched_skills,
             missing_skills=missing_skills,
             major_compatible=major_compatible,
-            major_name=student_major
+            major_name=student_major,
+            ai_analysis=project_ai_data
         )
 
         return {

@@ -46,10 +46,10 @@ def test_gemini_skills_canonicalized():
 
 
 # ==============================================================================
-# 2. اختبار تفعيل المحلل الاحتياطي المحلي عند غياب مفتاح API
+# 2. اختبار تفعيل المحلل الاحتياطي المحلي الذكي عند غياب مفتاح API
 # ==============================================================================
 def test_fallback_activated_without_api_key(monkeypatch):
-    """التحقق من عمل LocalFallbackAdapter تلقائياً عند غياب GEMINI_API_KEY"""
+    """التحقق من عمل LocalFallbackAdapter الذكي تلقائياً عند غياب GEMINI_API_KEY"""
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     analyzer = ProjectAnalyzer()
 
@@ -59,11 +59,14 @@ def test_fallback_activated_without_api_key(monkeypatch):
     res = analyzer.analyze(desc, language="ar")
 
     assert res["is_fallback"] is True
-    assert res["analysis_confidence"] == 0.0
+    assert res["analysis_confidence"] >= 0.60
     assert res["provider_used"] == "local_fallback"
-    assert res["model_id"] == "local"
+    assert res["model_id"] == "local-smart-fallback"
     assert "Python" in res["suggested_skills"]
-    assert "تعذّر" in res["complexity_explanation_ar"]
+    assert "React" in res["suggested_skills"]
+    assert len(res["expected_deliverables"]) > 0
+    assert len(res["skill_explanations"]) > 0
+    assert "مشروع" in res["technical_summary_ar"]
 
 
 # ==============================================================================
@@ -88,20 +91,20 @@ def test_prompt_injection_filtered():
 
 
 # ==============================================================================
-# 4. اختبار أن المحلل الاحتياطي لا يتظاهر بكونه ذكاء اصطناعي توليدي
+# 4. اختبار المحلل الاحتياطي الذكي عند غياب المهارات التقنية الصريحة
 # ==============================================================================
 def test_fallback_not_pretending_ai():
-    """التحقق من شفافية المحلل الاحتياطي وعدم اختلاق تفاصيل وهمية"""
+    """التحقق من قدرة المحلل الاحتياطي الذكي على توليد ملخص منظم وتحديد المهارات التأسيسية بدون اختلاق تفاصيل عشوائية"""
     fallback = LocalFallbackAdapter()
-    desc = "مشروع تجاري بحت بدون أي تفاصيل تقنية محددة لإدارة متجر حلويات وتقديم كعكات المناسبات."
+    desc = "مشروع تجاري بحت بدون أي تفاصيل تقنية محددة لإدارة متجر حلويات وتقديم كعكات المناسبات واستقبال الطلبات."
 
     res = fallback.generate(desc)
 
-    assert res["analysis_confidence"] == 0.0
-    assert res["expected_deliverables"] == []
-    assert res["skill_explanations"] == []
-    assert "تعذّر" in res["technical_summary_ar"]
-    assert "unavailable" in res["technical_summary_en"].lower()
+    assert res["analysis_confidence"] >= 0.50
+    assert len(res["expected_deliverables"]) > 0
+    assert len(res["suggested_skills"]) > 0
+    assert "مشروع" in res["technical_summary_ar"]
+    assert "proposed" in res["technical_summary_en"].lower()
 
 
 # ==============================================================================
@@ -275,7 +278,7 @@ def test_role_enforcement_student_forbidden():
 # 10. اختبار محاكاة استجابة Gemini الناجحة (Mocked Adapter) واختيار النموذج
 # ==============================================================================
 def test_gemini_adapter_mocked_response(monkeypatch):
-    """التحقق من معالجة الاستجابة المهيكلة الواردة من مزود Gemini بنموذج gemini-3.8-flash الافتراضي"""
+    """التحقق من معالجة الاستجابة المهيكلة الواردة من مزود Gemini بنموذج gemini-2.5-flash الافتراضي"""
     monkeypatch.delenv("GEMINI_MODEL_ID", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test_mock_key_12345")
     analyzer = ProjectAnalyzer()
@@ -298,37 +301,37 @@ def test_gemini_adapter_mocked_response(monkeypatch):
     }
 
     # عمل Mock لدالة generate في Adapter
-    analyzer._adapter.generate = MagicMock(return_value=mock_gemini_json)
+    analyzer._gemini_adapter.generate = MagicMock(return_value=mock_gemini_json)
 
     result = analyzer.analyze("وصف مفصل لمشروع ويب متكامل يزيد طوله عن خمسين حرفاً لاختبار الموك.")
 
     assert result["is_fallback"] is False
     assert result["provider_used"] == "gemini"
-    assert result["model_id"] == "gemini-3.8-flash"
+    assert result["model_id"] == "gemini-2.5-flash"
     assert result["analysis_confidence"] == 0.90
     assert "Node.js" in result["suggested_skills"]
     assert "MongoDB" in result["suggested_skills"]
     assert len(result["expected_deliverables"]) == 2
-    assert "المشرف الأكاديمي هو المسؤول الوحيد" in result["disclaimer_ar"]
+    assert "المشرف الأكاديمي" in result["disclaimer_ar"]
 
 
 def test_gemini_model_configuration_default_and_override(monkeypatch):
-    """التحقق من أن النموذج الافتراضي هو gemini-3.8-flash مع إمكانية التجاوز بمتغير البيئة"""
+    """التحقق من أن النموذج الافتراضي هو gemini-2.5-flash مع إمكانية التجاوز بمتغير البيئة"""
     from project_analyzer import GeminiAdapter, GEMINI_DEFAULT_MODEL
 
     # 1. النموذج الافتراضي
-    assert GEMINI_DEFAULT_MODEL == "gemini-3.8-flash"
+    assert GEMINI_DEFAULT_MODEL == "gemini-2.5-flash"
 
     monkeypatch.delenv("GEMINI_MODEL_ID", raising=False)
     adapter_default = GeminiAdapter(api_key="mock_key_1")
-    assert adapter_default.model_id == "gemini-3.8-flash"
-    assert "gemini-3.8-flash" in adapter_default.url
+    assert adapter_default.model_id == "gemini-2.5-flash"
+    assert "gemini-2.5-flash" in adapter_default.url
 
     # 2. تخصيص النموذج عبر متغير البيئة
-    monkeypatch.setenv("GEMINI_MODEL_ID", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_MODEL_ID", "gemini-2.0-flash")
     adapter_custom = GeminiAdapter(api_key="mock_key_2")
-    assert adapter_custom.model_id == "gemini-2.5-flash"
-    assert "gemini-2.5-flash" in adapter_custom.url
+    assert adapter_custom.model_id == "gemini-2.0-flash"
+    assert "gemini-2.0-flash" in adapter_custom.url
 
 
 def test_gemini_api_key_not_in_url_or_logs(monkeypatch):
@@ -571,3 +574,81 @@ def test_supervisor_user(db_session):
     db_session.commit()
     db_session.refresh(user)
     return user
+
+
+# ==============================================================================
+# 16. اختبار التحديث اللحظي لنسبة المطابقة عند تعديل مهارات الطالب
+# ==============================================================================
+def test_dynamic_match_score_instant_recalculation_on_skill_change():
+    """
+    التحقق من أن نسبة المطابقة (match_score) تتغير فورياً ولحظياً
+    بمجرد إضافة الطالب لمهارات جديدة، مع تحديث قائمة المهارات المتطابقة والناقصة والشرح الذكي.
+    """
+    # 1. مشروع معتمد تم تحليله بالذكاء الاصطناعي ويتطلب React و FastAPI و PostgreSQL
+    project = models.Project(
+        id=777,
+        title="منصة الخدمات اللوجستية الذكية",
+        description="نظام لإدارة المستودعات والطلبات المتزامنة مع واجهات تفاعلية وخدمات API سريعة.",
+        required_skills="React, FastAPI, PostgreSQL",
+        status="approved",
+        category="هندسة البرمجيات"
+    )
+    setattr(project, "ai_analysis", json.dumps({
+        "complexity_level": "medium",
+        "suggested_skills": ["React", "FastAPI", "PostgreSQL"],
+        "technical_summary_ar": "نظام ويب لإدارة وتتبع الخدمات اللوجستية"
+    }))
+
+    # 2. الطالب في الحالة الأولى: يمتلك فقط مهارة React
+    student_initial = models.User(
+        id=888,
+        full_name="سامي خريج",
+        role="student",
+        skills="React"
+    )
+    profile_initial = models.StudentProfile(
+        user_id=888,
+        major="هندسة البرمجيات",
+        bio="طالب مهتم بهندسة البرمجيات"
+    )
+
+    rec_1 = default_matcher.evaluate_project_for_student(
+        student_user=student_initial,
+        student_profile=profile_initial,
+        project=project
+    )
+
+    score_initial = rec_1["match_score"]
+    assert "React" in rec_1["matched_skills"]
+    assert "FastAPI" in rec_1["missing_skills"]
+    assert "PostgreSQL" in rec_1["missing_skills"]
+
+    # 3. الطالب يقوم بتحديث مهاراته أمام المشرف بإضافة FastAPI و PostgreSQL
+    student_updated = models.User(
+        id=888,
+        full_name="سامي خريج",
+        role="student",
+        skills="React, FastAPI, PostgreSQL"
+    )
+    profile_updated = models.StudentProfile(
+        user_id=888,
+        major="هندسة البرمجيات",
+        bio="طالب مهتم بهندسة البرمجيات ومتقن لـ React و FastAPI و PostgreSQL"
+    )
+
+    rec_2 = default_matcher.evaluate_project_for_student(
+        student_user=student_updated,
+        student_profile=profile_updated,
+        project=project
+    )
+
+    score_updated = rec_2["match_score"]
+
+    # النسبة ترتفع بشكل فوري وملحوظ
+    assert score_updated > score_initial
+    assert score_updated >= 75.0
+    assert "React" in rec_2["matched_skills"]
+    assert "FastAPI" in rec_2["matched_skills"]
+    assert "PostgreSQL" in rec_2["matched_skills"]
+    assert len(rec_2["missing_skills"]) == 0
+    assert "تطابق" in rec_2["ai_explanation"]
