@@ -18,41 +18,39 @@ INSECURE_SECRETS = {
     "password"
 }
 
+_ENV_NAME = os.getenv("ENVIRONMENT", "").strip().lower()
 IS_PRODUCTION = (
-    os.getenv("RENDER") == "true" or 
-    os.getenv("ENVIRONMENT", "").lower() in ["production", "prod"]
+    os.getenv("RENDER") == "true"
+    or _ENV_NAME in ["production", "prod"]
+)
+IS_DEPLOYED_ENV = (
+    IS_PRODUCTION
+    or _ENV_NAME in ["staging", "stage", "preview"]
+    or bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("FLY_APP_NAME") or os.getenv("HEROKU_APP_NAME"))
 )
 
 # تقليم المسافات وعلامات الاقتباس المحيطة التي قد تنتج عن النسخ واللصق في لوحة التحكم
 raw_secret = os.getenv("SECRET_KEY", "").strip().strip("'\"")
 insecure_secrets_lower = {s.lower() for s in INSECURE_SECRETS}
 
-if IS_PRODUCTION:
-    key_length = len(raw_secret)
-    is_set = bool(raw_secret)
 
-    # تشخيص أمني آمن: تسجيل وجود المتغير وطوله فقط دون طباعة أو كشف أي جزء من قيمته
-    logger.info(
-        "Production security check: SECRET_KEY present=%s, length=%d characters",
-        is_set,
-        key_length
-    )
-
-    if not raw_secret:
+def _validate_strong_secret(candidate: str, env_label: str) -> str:
+    key_length = len(candidate)
+    if not candidate:
         error_msg = (
-            "CRITICAL SECURITY ERROR: Running in production mode without a valid SECRET_KEY. "
-            "The SECRET_KEY environment variable is missing or empty in the Render environment. "
-            "You MUST set the SECRET_KEY environment variable in your Render dashboard (minimum 32 characters). "
+            f"CRITICAL SECURITY ERROR: Running in {env_label} without a valid SECRET_KEY. "
+            "The SECRET_KEY environment variable is missing or empty. "
+            "You MUST set SECRET_KEY (minimum 32 characters). "
             "Server startup is blocked to protect authentication integrity."
         )
         logger.critical(error_msg)
         raise RuntimeError(error_msg)
 
-    if raw_secret.lower() in insecure_secrets_lower:
+    if candidate.lower() in insecure_secrets_lower:
         error_msg = (
-            "CRITICAL SECURITY ERROR: Running in production mode with a known insecure/example SECRET_KEY. "
-            "The value configured in Render matches an insecure default placeholder (e.g. from .env.example). "
-            "You MUST generate and set a unique, random SECRET_KEY in your Render dashboard (minimum 32 characters). "
+            f"CRITICAL SECURITY ERROR: Running in {env_label} with a known insecure/example SECRET_KEY. "
+            "The configured value matches an insecure default placeholder (e.g. from .env.example). "
+            "You MUST generate and set a unique, random SECRET_KEY (minimum 32 characters). "
             "Server startup is blocked to protect authentication integrity."
         )
         logger.critical(error_msg)
@@ -60,17 +58,30 @@ if IS_PRODUCTION:
 
     if key_length < 32:
         error_msg = (
-            f"CRITICAL SECURITY ERROR: Running in production mode with a weak SECRET_KEY. "
+            f"CRITICAL SECURITY ERROR: Running in {env_label} with a weak SECRET_KEY. "
             f"The provided SECRET_KEY length is {key_length} characters, which is less than the required minimum of 32 characters. "
-            "You MUST set a stronger SECRET_KEY in your Render dashboard (minimum 32 characters). "
+            "You MUST set a stronger SECRET_KEY (minimum 32 characters). "
             "Server startup is blocked to protect authentication integrity."
         )
         logger.critical(error_msg)
         raise RuntimeError(error_msg)
 
-    SECRET_KEY = raw_secret
+    return candidate
+
+
+if IS_PRODUCTION or IS_DEPLOYED_ENV:
+    env_label = "production mode" if IS_PRODUCTION else f"deployed environment ({_ENV_NAME or 'cloud'})"
+    # تشخيص أمني آمن: تسجيل وجود المتغير وطوله فقط دون طباعة أو كشف أي جزء من قيمته
+    logger.info(
+        "Security check (%s): SECRET_KEY present=%s, length=%d characters",
+        env_label,
+        bool(raw_secret),
+        len(raw_secret),
+    )
+    SECRET_KEY = _validate_strong_secret(raw_secret, env_label)
 elif raw_secret:
-    SECRET_KEY = raw_secret
+    # حتى محلياً: إذا قُدّم SECRET_KEY صراحةً يجب أن يكون قوياً وغير افتراضي
+    SECRET_KEY = _validate_strong_secret(raw_secret, "configured SECRET_KEY mode")
 elif os.getenv("DEV_INSECURE_KEY", "").strip() == "1":
     # opt-in only, for local development: tokens are signed with a key that is public in the repo
     logger.warning("DEV_INSECURE_KEY=1: signing tokens with the public development key. Never use this in a deployment.")

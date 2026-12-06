@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import text, or_
 
@@ -319,6 +320,17 @@ def home_link(user_id: Optional[int], db: Session) -> str:
     return "/my-projects"
 
 
+def lock_project_for_update(project_id: int, db: Session) -> Optional[models.Project]:
+    """قفل سطر المشروع للتعديل المتزامن مع تحديث سمات الكائن من قاعدة البيانات (تجنب القيم القديمة في Identity Map)"""
+    return (
+        db.query(models.Project)
+        .filter(models.Project.id == project_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+
 def get_project_accepted_members(project_id: int, db: Session) -> int:
     """حساب عدد المقاعد المشغولة حالياً (الطلبات المقبولة والمعتمدة أكاديمياً فقط) لمشروع محدد"""
     return db.query(models.Application).filter(
@@ -416,11 +428,12 @@ def login(
     """تسجيل الدخول وتوليد رمز الوصول JWT، مع تحديد معدل المحاولات لكل IP ولكل حساب"""
     clean_username = user_credentials.username.strip().lower()
     ip = ratelimit.client_ip(request)
-    for limiter, key in ((ratelimit.LOGIN_IP_LIMITER, ip), (ratelimit.LOGIN_ACCOUNT_LIMITER, clean_username)):
-        wait = limiter.retry_after(key)
-        if wait:
-            raise too_many_requests(wait)
-    ratelimit.LOGIN_IP_LIMITER.hit(ip)
+    ip_wait = ratelimit.LOGIN_IP_LIMITER.consume(ip)
+    if ip_wait:
+        raise too_many_requests(ip_wait)
+    account_wait = ratelimit.LOGIN_ACCOUNT_LIMITER.retry_after(clean_username)
+    if account_wait:
+        raise too_many_requests(account_wait)
 
     try:
         user = db.query(models.User).filter(models.User.email == clean_username).first()
@@ -474,10 +487,9 @@ def get_me(current_user: models.User = Depends(get_current_user)):
 def create_user(user: schemas.UserCreate, request: Request, db: Session = Depends(get_db)):
     """إنشاء حساب مستخدم جديد مع حماية أمنية لمنع التصعيد الذاتي للصلاحيات وتحديد معدل التسجيل لكل IP"""
     ip = ratelimit.client_ip(request)
-    wait = ratelimit.REGISTER_IP_LIMITER.retry_after(ip)
+    wait = ratelimit.REGISTER_IP_LIMITER.consume(ip)
     if wait:
         raise too_many_requests(wait)
-    ratelimit.REGISTER_IP_LIMITER.hit(ip)
     try:
         clean_email = user.email.strip().lower()
         db_user = db.query(models.User).filter(models.User.email == clean_email).first()
@@ -512,10 +524,9 @@ def create_user(user: schemas.UserCreate, request: Request, db: Session = Depend
             skills=""
         )
         db.add(new_user)
-        db.commit()
-        db.refresh(new_user)
+        db.flush()
 
-        # إنشاء سجل ملف أكاديمي مبدئي للطلبة
+        # إنشاء سجل ملف أكاديمي مبدئي للطلبة ضمن نفس المعاملة الذرية
         if user_role == "student":
             clean_major = user.major.strip() if user.major and isinstance(user.major, str) and user.major.strip() else None
             student_profile = models.StudentProfile(
@@ -525,12 +536,19 @@ def create_user(user: schemas.UserCreate, request: Request, db: Session = Depend
                 interests=""
             )
             db.add(student_profile)
-            db.commit()
-            db.refresh(new_user)
+
+        db.commit()
+        db.refresh(new_user)
 
         return format_user_item(new_user)
     except HTTPException:
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="البريد الإلكتروني مسجل مسبقاً لمستخدم آخر"
+        )
     except Exception:
         db.rollback()
         logger.error("Error in create_user", exc_info=True)
@@ -683,6 +701,19 @@ def signed_url_or_503(key: str) -> str:
         )
 
 
+def delete_storage_keys_best_effort(keys) -> None:
+    """حذف ملفات التخزين بعد نجاح المعاملة مع عزل أي إخفاق فردي دون إفساد حالة قاعدة البيانات"""
+    seen = set()
+    for key in keys:
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        try:
+            storage.delete(key)
+        except Exception:
+            logger.warning("Failed to delete storage object %s", key, exc_info=True)
+
+
 @app.post("/users/me/cv-upload")
 @app.post("/api/users/me/cv-upload")
 async def upload_student_cv(
@@ -696,6 +727,10 @@ async def upload_student_cv(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="رفع السيرة الذاتية متاح للطلاب فقط"
         )
+    wait = ratelimit.CV_UPLOAD_LIMITER.consume(str(current_user.id))
+    if wait is not None:
+        raise too_many_requests(wait)
+
     data = await read_upload_limited(file, CV_MAX_BYTES)
     if not (file.filename or "").lower().endswith(".pdf") or not data.startswith(storage.PDF_MAGIC):
         raise HTTPException(
@@ -712,7 +747,12 @@ async def upload_student_cv(
         db.add(profile)
     old_key = profile.cv_key
     profile.cv_key = key
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        storage.delete(key)
+        raise
     if old_key and old_key != key:
         storage.delete(old_key)
 
@@ -805,10 +845,25 @@ def get_users(
     current_user: models.User = Depends(require_role(["supervisor", "admin"]))
 ):
     """جلب قائمة المستخدمين (للمشرف والأدمن فقط) مع الفلترة بحسب الدور.
-    الشركات ترى بيانات المتقدمين عبر /projects/{id}/applications فقط"""
-    query = db.query(models.User)
+    المشرف الأكاديمي يرى الحسابات النشطة غير الإدارية فقط؛ الشركات ترى المتقدمين عبر مساراتها المخصصة."""
+    from sqlalchemy.orm import joinedload
+
+    viewer_role = (current_user.role or "").lower()
+    query = db.query(models.User).options(joinedload(models.User.profile))
+
+    if viewer_role != "admin":
+        query = query.filter(
+            models.User.role != "admin",
+            models.User.is_active.isnot(False)
+        )
+
     if role:
         r = role.lower().strip()
+        if r == "admin" and viewer_role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="ليس لديك الصلاحية لعرض حسابات الإدارة"
+            )
         if r in ["company", "partner", "business"]:
             query = query.filter(models.User.role.in_(["company", "partner", "business"]))
         else:
@@ -1085,8 +1140,8 @@ def get_recommended_projects(
     return result
 
 
-# مصفوفة حدود معدل الطلبات (In-memory rate limit) لمسار تحليل المشاريع بالذكاء الاصطناعي (10 طلبات/دقيقة/مستخدم)
-_analyzer_rate_limit: dict = {}
+# محدّد معدل الطلبات (Thread-safe SlidingWindowLimiter) لمسار تحليل المشاريع بالذكاء الاصطناعي (10 طلبات/دقيقة/مستخدم)
+_analyzer_rate_limit = ratelimit.AI_ANALYZER_LIMITER
 
 
 @app.post("/projects/analyze", response_model=schemas.ProjectAnalysisResponse, summary="تحليل وصف مشروع الشركة بالذكاء الاصطناعي")
@@ -1105,17 +1160,14 @@ def analyze_project_description(
     - لا يكتب في قاعدة البيانات مباشرة؛ يُعاد التحليل إلى الواجهة للمراجعة ثم يُرسل كـ snapshot اختياري مع إنشاء المشروع.
     - معدل الطلبات: 10 طلبات في الدقيقة كحد أقصى لكل مستخدم.
     """
-    import time
-    now = time.time()
-    user_requests = _analyzer_rate_limit.get(current_user.id, [])
-    user_requests = [t for t in user_requests if now - t < 60.0]
-    if len(user_requests) >= 10:
+    rate_key = str(current_user.id)
+    wait = _analyzer_rate_limit.consume(rate_key)
+    if wait is not None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="تجاوزت الحد المسموح به لتحليل المشاريع (10 طلبات في الدقيقة). يرجى الانتظار دقيقة قبل المحاولة مجدداً."
+            detail="تجاوزت الحد المسموح به لتحليل المشاريع (10 طلبات في الدقيقة). يرجى الانتظار دقيقة قبل المحاولة مجدداً.",
+            headers={"Retry-After": str(wait)},
         )
-    user_requests.append(now)
-    _analyzer_rate_limit[current_user.id] = user_requests
 
     analyzer = get_analyzer()
     try:
@@ -1234,11 +1286,34 @@ def update_project(
         update_data["required_skills"] = clean_skills(update_data["required_skills"])
 
     if "max_members" in update_data:
-        if update_data["max_members"] < 1:
+        if update_data["max_members"] < 1 or update_data["max_members"] > schemas.MAX_MEMBERS_LIMIT:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="عدد المقاعد يجب أن يكون رقماً صحيحاً موجباً (1 على الأقل)"
+                detail=f"عدد المقاعد يجب أن يكون بين 1 و {schemas.MAX_MEMBERS_LIMIT}"
             )
+
+    locked_proj = lock_project_for_update(project.id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {id} غير موجود"
+        )
+    project = locked_proj
+
+    is_owner = project.created_by == current_user.id
+    is_supervisor_or_admin = supervisor_can_manage(project, current_user)
+    if not (is_owner or is_supervisor_or_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لتعديل هذا المشروع، فقط المالك أو المشرف يمكنه ذلك"
+        )
+    if not is_supervisor_or_admin and ("max_members" in update_data or "seats" in update_data):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تحديد عدد المقاعد مخصص للمشرف الأكاديمي فقط"
+        )
+
+    if "max_members" in update_data:
         current_members = get_project_accepted_members(project.id, db)
         if update_data["max_members"] < current_members:
             raise HTTPException(
@@ -1291,10 +1366,22 @@ def update_project_seats(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="ليس لديك الصلاحية لتحديد مقاعد هذا المشروع، فقط المشرف الأكاديمي أو الأدمن"
         )
-    if seats_in.seats < 1:
+    if seats_in.seats < 1 or seats_in.seats > schemas.MAX_MEMBERS_LIMIT:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="عدد المقاعد يجب أن يكون رقماً صحيحاً موجباً (1 على الأقل)"
+            detail=f"عدد المقاعد يجب أن يكون بين 1 و {schemas.MAX_MEMBERS_LIMIT}"
+        )
+    locked_proj = lock_project_for_update(id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {id} غير موجود"
+        )
+    project = locked_proj
+    if user_role not in ("supervisor", "admin") or not supervisor_can_manage(project, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لتحديد مقاعد هذا المشروع، فقط المشرف الأكاديمي أو الأدمن"
         )
     current_members = get_project_accepted_members(project.id, db)
     if seats_in.seats < current_members:
@@ -1417,14 +1504,39 @@ def delete_project(
 
     user_role = (current_user.role or "").lower()
     is_owner = project.created_by == current_user.id
-    is_supervisor = user_role == "supervisor"
     is_admin = user_role == "admin"
+    is_supervisor_allowed = user_role == "supervisor" and supervisor_can_manage(project, current_user)
 
-    if not (is_owner or is_supervisor or is_admin):
+    if not (is_owner or is_supervisor_allowed or is_admin):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="ليس لديك الصلاحية لحذف هذا المشروع، فقط المالك أو المشرف أو المسؤول يمكنه ذلك"
         )
+
+    if not (is_admin or is_supervisor_allowed) and project.status in ("approved", "academically_approved"):
+        if get_project_accepted_members(id, db) > 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="لا يمكن حذف مشروع معتمد يضم طلاباً مقبولين، يرجى التواصل مع المشرف الأكاديمي"
+            )
+        has_reports = db.query(models.Report.id).filter(models.Report.project_id == id).first() is not None
+        has_academic_messages = db.query(models.Message.id).filter(
+            models.Message.project_id == id,
+            models.Message.conversation_type.in_(["supervisor_student", "supervisor"])
+        ).first() is not None
+        if has_reports or has_academic_messages:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="لا يمكن حذف مشروع معتمد يحتوي على تقارير أو أنشطة إشرافية مسجلة، يرجى التواصل مع المشرف الأكاديمي"
+            )
+
+    report_keys = [
+        row[0]
+        for row in db.query(models.Report.file_key)
+        .filter(models.Report.project_id == id, models.Report.file_key.isnot(None))
+        .all()
+        if row[0]
+    ]
 
     try:
         # تسجيل سجل التدقيق الأمني (Audit Trail)
@@ -1434,7 +1546,9 @@ def delete_project(
         )
 
         # الحذف المتسلسل (Cascading Deletion) الآمن داخل معاملة ذرية تمنع أي تعارض قيود خارجية
-        db.query(models.Notification).filter(models.Notification.project_id == id).delete(synchronize_session=False)
+        db.query(models.Notification).filter(
+            or_(models.Notification.project_id == id, models.Notification.related_project_id == id)
+        ).delete(synchronize_session=False)
         db.query(models.Message).filter(models.Message.project_id == id).delete(synchronize_session=False)
         db.query(models.Report).filter(models.Report.project_id == id).delete(synchronize_session=False)
         db.query(models.Favorite).filter(models.Favorite.project_id == id).delete(synchronize_session=False)
@@ -1449,6 +1563,8 @@ def delete_project(
             detail="حدث خطأ أثناء حذف المشروع وسجلاته المرتبطة"
         )
 
+    delete_storage_keys_best_effort(report_keys)
+
     return None
 
 
@@ -1457,29 +1573,61 @@ def delete_project(
 def get_project_members(
     id: int,
     db: Session = Depends(get_db),
-    current_user: Optional[models.User] = Depends(get_optional_user)
+    current_user: models.User = Depends(get_current_user)
 ):
-    """جلب قائمة الطلاب المقبولين بالمشروع مع تخصصاتهم الأكاديمية وسجلاتهم"""
-    project = db.query(models.Project).filter(models.Project.id == id).first()
+    """جلب قائمة الطلاب المقبولين بالمشروع مع التحقق من الظهور والصلاحيات وحماية البريد الإلكتروني"""
+    project = (
+        visible_projects_query(db.query(models.Project), current_user)
+        .filter(models.Project.id == id)
+        .first()
+    )
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"المشروع برقم {id} غير موجود"
         )
+
+    user_role = (current_user.role or "").lower()
+    is_admin = user_role == "admin"
+    is_sup_allowed = user_role == "supervisor" and supervisor_can_manage(project, current_user)
+    is_owner = project.created_by == current_user.id
+    is_member = is_approved_member(project.id, current_user.id, db)
+
+    if not (is_admin or is_sup_allowed or is_owner or is_member):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لعرض أعضاء هذا المشروع"
+        )
+
+    from sqlalchemy.orm import joinedload
+
     apps = db.query(models.Application).filter(
         models.Application.project_id == id,
-        models.Application.status.in_(["accepted", "academically_approved"])
+        models.Application.status.in_(APPROVED_MEMBER_STATUSES)
     ).all()
+    if not apps:
+        return []
+
+    student_ids = [a.student_id for a in apps]
+    students_by_id = {
+        u.id: u
+        for u in db.query(models.User)
+        .options(joinedload(models.User.profile))
+        .filter(models.User.id.in_(student_ids))
+        .all()
+    }
+
+    can_see_all_emails = is_admin or is_sup_allowed
     members = []
     for a in apps:
-        student = db.query(models.User).filter(models.User.id == a.student_id).first()
+        student = students_by_id.get(a.student_id)
         if student:
             prof = student.profile
             members.append(schemas.ProjectMemberOut(
                 id=a.id,
                 user_id=student.id,
                 full_name=student.full_name,
-                email=student.email,
+                email=student.email if (can_see_all_emails or student.id == current_user.id) else None,
                 role="student",
                 major=prof.major if prof else None,
                 skills=(prof.skills if prof and prof.skills else student.skills) or ""
@@ -1575,7 +1723,14 @@ def apply_to_project(
         message=application.message
     )
     db.add(new_app)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="لقد قمت بالتقديم على هذا المشروع مسبقاً ولا يمكنك التقديم أكثر من مرة"
+        )
     db.refresh(new_app)
 
     # توليد إشعار فوري للمشرف الأكاديمي فقط (لا إشعار للشركة)
@@ -1767,17 +1922,53 @@ def update_application_status(
             detail=f"انتقال غير مسموح من الحالة '{current_status}' إلى '{new_status}'"
         )
 
-    if new_status == "academically_approved" and (not project or project.status != "approved"):
+    # قفل المشروع وتحديث صفوف الهوية (populate_existing) قبل فحص الصلاحية والاعتماد والسعة لمنع القراءة القديمة
+    locked_proj = lock_project_for_update(application.project_id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشروع المطلوب غير موجود"
+        )
+    project = locked_proj
+
+    if user_role not in ("supervisor", "admin") or not supervisor_can_manage(project, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لتغيير حالة هذا الطلب، فقط المشرف الأكاديمي المسؤول أو الأدمن"
+        )
+
+    locked_app = (
+        db.query(models.Application)
+        .filter(models.Application.id == id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_app:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="طلب الانضمام غير موجود"
+        )
+    application = locked_app
+    current_status = normalize_application_status(application.status)
+    if new_status == current_status:
+        return format_application_item(application, db)
+    if new_status not in SUPERVISOR_TRANSITIONS.get(current_status, set()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"انتقال غير مسموح من الحالة '{current_status}' إلى '{new_status}'"
+        )
+
+    if new_status == "academically_approved" and project.status != "approved":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="لا يمكن اعتماد الطلب أكاديمياً قبل اعتماد المشروع نفسه"
         )
 
-    # فحص السعة عند أي انتقال يحجز مقعداً جديداً مع قفل التنافس المتزامن
+    # إعادة فحص السعة بعد القفل باستخدام max_members المحدَّثة من قاعدة البيانات
     if new_status in ("academically_approved", "accepted") and current_status not in ("academically_approved", "accepted"):
-        locked_proj = db.query(models.Project).filter(models.Project.id == application.project_id).with_for_update().first()
         current_accepted = get_project_accepted_members(application.project_id, db)
-        max_cap = (locked_proj.max_members if locked_proj else (project.max_members if project else 4)) or 4
+        max_cap = project.max_members or 4
         if current_accepted >= max_cap:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1787,8 +1978,8 @@ def update_application_status(
     application.status = new_status
     if feedback_text:
         application.feedback = feedback_text
-    # المشرف الذي يعتمد أول طالب يصبح المشرف المسند للمشروع (دون تغيير حالة المشروع)
-    if new_status == "academically_approved" and project and not project.supervisor_id:
+    # المشرف الذي يعتمد أول طالب يصبح المشرف المسند للمشروع (باستخدام supervisor_id المحدَّث بعد القفل)
+    if new_status == "academically_approved" and not project.supervisor_id:
         project.supervisor_id = current_user.id
     db.commit()
     db.refresh(application)
@@ -2289,14 +2480,22 @@ REPORT_MAX_BYTES = 10 * 1024 * 1024
 
 
 def can_review_report(project: Optional[models.Project], user: models.User) -> bool:
-    """مراجعة التقرير: مالك المشروع، المشرف المسند إليه، أو الأدمن"""
-    if (user.role or "").lower() == "admin":
+    """مراجعة التقرير: الأدمن، المشرف المسند للمشروع، أو الشركة المالكة للمشروع (لا يُسمح للطلاب بمراجعة التقارير)"""
+    role = (user.role or "").lower()
+    if role == "admin":
         return True
-    return bool(project) and user.id in (project.created_by, project.supervisor_id)
+    if not project:
+        return False
+    if role == "supervisor":
+        return bool(project.supervisor_id and project.supervisor_id == user.id)
+    if role in COMPANY_ROLES:
+        return project.created_by == user.id
+    return False
 
 
 def can_view_report(report: models.Report, project: Optional[models.Project], user: models.User, db: Session) -> bool:
     role = (user.role or "").lower()
+    # ملاحظة سياسات: يُسمح للمشرف الأكاديمي حالياً بمراجعة جميع التقارير حتى تأكيد سياسة التقييد بالمشرف المسند
     if role in ("supervisor", "admin") or report.student_id == user.id:
         return True
     if project and project.created_by == user.id:
@@ -2331,16 +2530,23 @@ def get_reports(
     query = db.query(models.Report)
 
     if user_role == "student":
-        # تقاريره وتقارير زملائه في المشاريع المعتمد فيها (academically_approved أو accepted القديمة)
+        # تقاريره وتقارير زملائه في المشاريع المعتمد فيها أو التي أنشأها واعتمدت أكاديمياً
         member_proj_ids = [
             a.project_id for a in db.query(models.Application.project_id).filter(
                 models.Application.student_id == current_user.id,
                 models.Application.status.in_(APPROVED_MEMBER_STATUSES)
             ).all()
         ]
+        owned_approved_ids = [
+            p[0] for p in db.query(models.Project.id).filter(
+                models.Project.created_by == current_user.id,
+                models.Project.status.in_(["approved", "academically_approved"])
+            ).all()
+        ]
+        all_stu_proj_ids = list(set(member_proj_ids + owned_approved_ids))
         query = query.filter(
             (models.Report.student_id == current_user.id) |
-            (models.Report.project_id.in_(member_proj_ids))
+            (models.Report.project_id.in_(all_stu_proj_ids))
         )
     elif user_role in COMPANY_ROLES:
         company_projects = db.query(models.Project.id).filter(models.Project.created_by == current_user.id).all()
@@ -2362,11 +2568,31 @@ def get_reports(
 @app.post("/api/reports/upload")
 async def upload_report_file(
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """رفع ملف تقرير (PDF/DOCX/PPTX/ZIP/DOC حتى 10 ميغابايت) إلى التخزين الخاص، يعيد file_key لاستخدامه في POST /reports/"""
+    """رفع ملف تقرير (PDF/DOCX/PPTX/ZIP/DOC حتى 10 ميغابايت) إلى التخزين الخاص، متاح للطلاب الأعضاء المعتمدين في مشروع فقط"""
     if (current_user.role or "").lower() != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="رفع ملفات التقارير متاح للطلاب فقط")
+
+    has_approved_membership = db.query(models.Application.id).filter(
+        models.Application.student_id == current_user.id,
+        models.Application.status.in_(APPROVED_MEMBER_STATUSES)
+    ).first() is not None
+    has_approved_owned = db.query(models.Project.id).filter(
+        models.Project.created_by == current_user.id,
+        models.Project.status.in_(["approved", "academically_approved"])
+    ).first() is not None
+    if not (has_approved_membership or has_approved_owned):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="لا يمكنك رفع ملف تقرير قبل اعتماد انضمامك لمشروع"
+        )
+
+    wait = ratelimit.REPORT_UPLOAD_LIMITER.consume(str(current_user.id))
+    if wait is not None:
+        raise too_many_requests(wait)
+
     data = await read_upload_limited(file, REPORT_MAX_BYTES)
     ext = os.path.splitext((file.filename or "").lower())[1]
     allowed = storage.REPORT_TYPES.get(ext)
@@ -2414,14 +2640,18 @@ def submit_report(
             detail="المشروع المرتبط بهذا التقرير غير موجود"
         )
 
-    if not is_approved_member(project.id, current_user.id, db):
+    is_creator_member = (
+        project.created_by == current_user.id
+        and project.status in ("approved", "academically_approved")
+    )
+    if not (is_approved_member(project.id, current_user.id, db) or is_creator_member):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="لا يمكنك رفع تقرير إلا لمشروع أنت عضو معتمد فيه"
         )
 
-    # الملف المرفوع يجب أن يكون ملف هذا الطالب نفسه
-    if report_in.file_key and not report_in.file_key.startswith(f"reports/{current_user.id}/"):
+    # الملف المرفوع يجب أن يكون ملف هذا الطالب نفسه وبصيغة مسار آمنة خالية من اجتياز المجلدات
+    if report_in.file_key and not storage.is_valid_user_report_key(report_in.file_key, current_user.id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ملف التقرير غير صالح")
 
     new_report = models.Report(
@@ -2527,8 +2757,11 @@ def update_report_status(
 
 @app.get("/analytics/overview", response_model=schemas.AnalyticsOverviewResponse)
 @app.get("/api/analytics/overview", response_model=schemas.AnalyticsOverviewResponse)
-def get_platform_analytics(db: Session = Depends(get_db)):
-    """حساب وإرجاع إحصائيات المنصة الحية مباشرة من قاعدة البيانات بنسبة 100% دون أي أرقام وهمية"""
+def get_platform_analytics(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_role(["supervisor", "admin"]))
+):
+    """حساب وإرجاع إحصائيات المنصة الحية مباشرة من قاعدة البيانات للمشرفين والإدارة فقط"""
     total_projects = db.query(models.Project).count()
     approved_projects = db.query(models.Project).filter(models.Project.status == "approved").count()
     pending_projects = db.query(models.Project).filter(models.Project.status == "pending").count()
@@ -2629,7 +2862,11 @@ def admin_create_user(
     user = models.User(full_name=payload.full_name, email=email, password_hash=utils.hash_password(payload.password),
                        role=role, skills="")
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="البريد الإلكتروني مسجل مسبقاً لمستخدم آخر")
     db.refresh(user)
     return format_user_item(user)
 
@@ -2684,10 +2921,28 @@ def admin_delete_user(
     if user.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="لا يمكنك تعطيل أو حذف حسابك الخاص")
     profile = db.query(models.StudentProfile).filter(models.StudentProfile.user_id == user.id).first()
-    cv_key = profile.cv_key if profile else None
-    db.query(models.User).filter(models.User.id == user.id).delete(synchronize_session=False)
-    db.commit()
-    storage.delete(cv_key)
+    cv_key = profile.cv_key if (profile and profile.cv_key) else None
+    report_keys = [
+        row[0]
+        for row in db.query(models.Report.file_key)
+        .filter(models.Report.student_id == user.id, models.Report.file_key.isnot(None))
+        .all()
+        if row[0]
+    ]
+    keys_to_delete = [cv_key, *report_keys]
+
+    try:
+        db.query(models.User).filter(models.User.id == user.id).delete(synchronize_session=False)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error(f"Error deleting user {user_id}: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="حدث خطأ أثناء حذف المستخدم وسجلاته المرتبطة"
+        )
+
+    delete_storage_keys_best_effort(keys_to_delete)
     return None
 
 
@@ -2713,7 +2968,10 @@ def add_my_favorite(project_id: int, db: Session = Depends(get_db), current_user
     exists = db.query(models.Favorite).filter(models.Favorite.user_id == current_user.id, models.Favorite.project_id == project_id).first()
     if not exists:
         db.add(models.Favorite(user_id=current_user.id, project_id=project_id))
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
     return None
 
 

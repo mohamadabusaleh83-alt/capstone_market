@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from typing import List, Optional, Dict
 from pydantic import BaseModel, EmailStr, ConfigDict, Field, field_validator
@@ -140,6 +141,7 @@ class PasswordChangeRequest(BaseModel):
 # ==========================================
 
 MAX_MEMBERS_LIMIT = 10
+MAX_AI_ANALYSIS_BYTES = 32 * 1024
 
 
 class ProjectCreate(BaseModel):
@@ -157,6 +159,19 @@ class ProjectCreate(BaseModel):
     @classmethod
     def strip_title(cls, v):
         return v.strip() if isinstance(v, str) else v
+
+    @field_validator("ai_analysis")
+    @classmethod
+    def validate_ai_analysis_size(cls, v):
+        if v is None:
+            return None
+        try:
+            encoded = json.dumps(v, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("ai_analysis must be JSON-serializable") from exc
+        if len(encoded) > MAX_AI_ANALYSIS_BYTES:
+            raise ValueError(f"ai_analysis payload exceeds {MAX_AI_ANALYSIS_BYTES} bytes limit")
+        return v
 
 
 class ProjectOwnerUpdate(BaseModel):
@@ -336,7 +351,7 @@ class ProjectMemberOut(BaseModel):
     id: int
     user_id: int
     full_name: str
-    email: str
+    email: Optional[str] = None
     role: str = "student"
     major: Optional[str] = None
     skills: Optional[str] = None
