@@ -3,7 +3,7 @@ import re
 import json
 import uuid
 import logging
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from datetime import datetime
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response, status, UploadFile, File
@@ -337,6 +337,17 @@ def get_project_accepted_members(project_id: int, db: Session) -> int:
         models.Application.project_id == project_id,
         models.Application.status.in_(["accepted", "academically_approved"])
     ).count()
+
+
+def get_project_protected_activity(project_id: int, db: Session) -> Tuple[bool, bool, bool]:
+    """فحص وجود نشاط أكاديمي محمي على المشروع: (أعضاء مقبولون، تقارير مرفوعة، رسائل إشراف أكاديمي)"""
+    has_accepted_members = get_project_accepted_members(project_id, db) > 0
+    has_reports = db.query(models.Report.id).filter(models.Report.project_id == project_id).first() is not None
+    has_academic_messages = db.query(models.Message.id).filter(
+        models.Message.project_id == project_id,
+        models.Message.conversation_type.in_(["supervisor_student", "supervisor"])
+    ).first() is not None
+    return has_accepted_members, has_reports, has_academic_messages
 
 
 def create_notification(
@@ -1333,11 +1344,25 @@ def update_project(
         key in PROJECT_CONTENT_FIELDS and getattr(project, key) != value
         for key, value in update_data.items()
     )
+    has_accepted_members, has_reports, has_academic_messages = get_project_protected_activity(project.id, db)
+    has_protected_activity = has_accepted_members or has_reports or has_academic_messages
+
+    if not is_supervisor_or_admin and content_changed and has_protected_activity:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="لا يمكن تعديل محتوى مشروع يضم طلاباً مقبولين أو تقارير أو أنشطة إشرافية مسجلة، يرجى التواصل مع المشرف الأكاديمي"
+        )
+
     for key, value in update_data.items():
         setattr(project, key, value)
 
-    # تعديل محتوى مشروع معتمد من قِبل مالكه يتطلب إعادة الاعتماد الأكاديمي
-    if content_changed and not is_supervisor_or_admin and project.status == "approved":
+    # تعديل محتوى مشروع معتمد غير مفعّل (دون نشاط محمي) من قِبل مالكه يعيده لقيد المراجعة الأكاديمية
+    if (
+        content_changed
+        and not is_supervisor_or_admin
+        and project.status in ("approved", "academically_approved")
+        and not has_protected_activity
+    ):
         project.status = "pending"
 
     db.commit()
@@ -1513,21 +1538,34 @@ def delete_project(
             detail="ليس لديك الصلاحية لحذف هذا المشروع، فقط المالك أو المشرف أو المسؤول يمكنه ذلك"
         )
 
-    if not (is_admin or is_supervisor_allowed) and project.status in ("approved", "academically_approved"):
-        if get_project_accepted_members(id, db) > 0:
+    # قفل المشروع قبل فحص النشاط المحمي لضمان التسلسل الآمن مع الاعتماد والتقارير ورسائل الإشراف المتزامنة
+    locked_proj = lock_project_for_update(id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {id} غير موجود"
+        )
+    project = locked_proj
+
+    is_owner = project.created_by == current_user.id
+    is_supervisor_allowed = user_role == "supervisor" and supervisor_can_manage(project, current_user)
+    if not (is_owner or is_supervisor_allowed or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لحذف هذا المشروع، فقط المالك أو المشرف أو المسؤول يمكنه ذلك"
+        )
+
+    if not (is_admin or is_supervisor_allowed):
+        has_accepted_members, has_reports, has_academic_messages = get_project_protected_activity(id, db)
+        if has_accepted_members:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="لا يمكن حذف مشروع معتمد يضم طلاباً مقبولين، يرجى التواصل مع المشرف الأكاديمي"
+                detail="لا يمكن حذف مشروع يضم طلاباً مقبولين، يرجى التواصل مع المشرف الأكاديمي"
             )
-        has_reports = db.query(models.Report.id).filter(models.Report.project_id == id).first() is not None
-        has_academic_messages = db.query(models.Message.id).filter(
-            models.Message.project_id == id,
-            models.Message.conversation_type.in_(["supervisor_student", "supervisor"])
-        ).first() is not None
         if has_reports or has_academic_messages:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="لا يمكن حذف مشروع معتمد يحتوي على تقارير أو أنشطة إشرافية مسجلة، يرجى التواصل مع المشرف الأكاديمي"
+                detail="لا يمكن حذف مشروع يحتوي على تقارير أو أنشطة إشرافية مسجلة، يرجى التواصل مع المشرف الأكاديمي"
             )
 
     report_keys = [
@@ -2130,6 +2168,25 @@ def create_project_message(
                 detail="المستلم المحدد ليس مصرحاً له بالمشاركة في هذه القناة"
             )
 
+    # قفل المشروع قبل كتابة الرسالة لمنع التنافس مع حذف المشروع أو تعديله المتزامن
+    locked_proj = lock_project_for_update(project_id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {project_id} غير موجود"
+        )
+    project = locked_proj
+    if not check_channel_access(project, conv_type, current_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية للدخول أو المشاركة في قناة هذه المحادثة"
+        )
+    if recipient_id and not check_channel_access(project, conv_type, recipient_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="المستلم المحدد ليس مصرحاً له بالمشاركة في هذه القناة"
+        )
+
     new_msg = models.Message(
         project_id=project_id,
         sender_id=current_user.id,
@@ -2653,6 +2710,24 @@ def submit_report(
     # الملف المرفوع يجب أن يكون ملف هذا الطالب نفسه وبصيغة مسار آمنة خالية من اجتياز المجلدات
     if report_in.file_key and not storage.is_valid_user_report_key(report_in.file_key, current_user.id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ملف التقرير غير صالح")
+
+    # قفل المشروع قبل تسجيل التقرير لمنع التنافس مع حذف المشروع المتزامن
+    locked_proj = lock_project_for_update(report_in.project_id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشروع المرتبط بهذا التقرير غير موجود"
+        )
+    project = locked_proj
+    is_creator_member = (
+        project.created_by == current_user.id
+        and project.status in ("approved", "academically_approved")
+    )
+    if not (is_approved_member(project.id, current_user.id, db) or is_creator_member):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="لا يمكنك رفع تقرير إلا لمشروع أنت عضو معتمد فيه"
+        )
 
     new_report = models.Report(
         project_id=report_in.project_id,
