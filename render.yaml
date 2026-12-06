@@ -4,12 +4,19 @@ services:
     runtime: python
     rootDir: backend
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    # Single-worker Uvicorn required while ratelimit.SlidingWindowLimiter stores state in-memory.
+    # Scaling horizontally (>1 worker or >1 instance) requires a shared rate-limit store (Redis or DB counters).
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.14.0
       - key: ENVIRONMENT
         value: production
+      # After manually running backend/migrations/002_phase2_ai_analysis_and_indexes.sql followed by
+      # backend/migrations/003_phase2_admin_audit_logs.sql, set ENABLE_STARTUP_DDL=false in Render
+      # Dashboard to skip startup DDL and run read-only schema checks.
+      - key: ENABLE_STARTUP_DDL
+        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY

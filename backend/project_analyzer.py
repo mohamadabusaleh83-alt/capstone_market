@@ -280,6 +280,8 @@ class ProjectAnalyzer:
             try:
                 prompt = self._build_prompt(description, language)
                 raw = self._gemini_adapter.generate(prompt)
+                if not isinstance(raw, dict):
+                    raise ValueError("AI provider returned non-object payload")
                 provider_used = "gemini"
                 model_id = getattr(self._gemini_adapter, "model_id", GEMINI_DEFAULT_MODEL)
             except Exception as gemini_err:
@@ -293,15 +295,40 @@ class ProjectAnalyzer:
         else:
             raw = self._fallback_adapter.generate(description)
 
+        if not isinstance(raw, dict):
+            raw = {}
+
         # التوحيد الإلزامي للمهارات عبر Phase 1 — MANDATORY
+        raw_skills = raw.get("suggested_skills", [])
+        raw_explanations = raw.get("skill_explanations", [])
         canonicalized_skills, skill_explanations = self._canonicalize_skills(
-            raw.get("suggested_skills", []),
-            raw.get("skill_explanations", [])
+            raw_skills if isinstance(raw_skills, list) else [],
+            raw_explanations if isinstance(raw_explanations, list) else [],
         )
 
-        confidence = float(raw.get("analysis_confidence", 0.0))
+        try:
+            confidence = float(raw.get("analysis_confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
         if not is_fallback_run and confidence == 0.0:
             confidence = 0.90
+
+        raw_complexity = str(raw.get("complexity_level") or "medium").strip().lower()
+        complexity = raw_complexity if raw_complexity in {"simple", "medium", "complex", "advanced"} else "medium"
+
+        raw_deliv = raw.get("expected_deliverables", [])
+        deliverables = [
+            str(item).strip()[:300]
+            for item in (raw_deliv if isinstance(raw_deliv, list) else [])
+            if isinstance(item, str) and item.strip()
+        ][:10]
+
+        raw_cat = raw.get("suggested_category")
+        suggested_cat = str(raw_cat).strip()[:120] if isinstance(raw_cat, str) and raw_cat.strip() else None
+
+        seat_range = raw.get("suggested_seat_range")
+        seat_range_str = str(seat_range).strip()[:60] if isinstance(seat_range, str) and seat_range.strip() else "3-4 طلاب"
 
         disclaimer_ar = (
             "هذا تحليل ذكي اقتراحي للمساعدة. "
@@ -313,15 +340,15 @@ class ProjectAnalyzer:
 
         return {
             "suggested_skills": canonicalized_skills,
-            "suggested_category": raw.get("suggested_category"),
-            "complexity_level": raw.get("complexity_level", "medium"),
-            "complexity_explanation_ar": raw.get("complexity_explanation_ar", ""),
-            "complexity_explanation_en": raw.get("complexity_explanation_en", ""),
-            "expected_deliverables": raw.get("expected_deliverables", []),
-            "technical_summary_ar": raw.get("technical_summary_ar", ""),
-            "technical_summary_en": raw.get("technical_summary_en", ""),
+            "suggested_category": suggested_cat,
+            "complexity_level": complexity,
+            "complexity_explanation_ar": str(raw.get("complexity_explanation_ar") or "")[:2000],
+            "complexity_explanation_en": str(raw.get("complexity_explanation_en") or "")[:2000],
+            "expected_deliverables": deliverables,
+            "technical_summary_ar": str(raw.get("technical_summary_ar") or "")[:3000],
+            "technical_summary_en": str(raw.get("technical_summary_en") or "")[:3000],
             "skill_explanations": skill_explanations,
-            "suggested_seat_range": raw.get("suggested_seat_range", "3-4 طلاب"),
+            "suggested_seat_range": seat_range_str,
             "analysis_confidence": confidence,
             "provider_used": provider_used,
             "model_id": model_id,
@@ -348,11 +375,13 @@ class ProjectAnalyzer:
         )
 
     def _sanitize(self, text: str) -> str:
-        """تعقيم النص لمنع Prompt Injection"""
+        """تعقيم النص لمنع Prompt Injection وإزالة محارف التحكم والفواصل"""
+        text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text or '')
         text = re.sub(r'<[^>]+>', '', text)
         text = re.sub(r'```[\s\S]*?```', '[code block removed]', text)
+        text = re.sub(r'-{3,}|={3,}', ' ', text)
         text = re.sub(
-            r'(ignore|forget|disregard|تجاهل|انس).{0,30}(instructions|prompt|تعليمات)',
+            r'(ignore|forget|disregard|override|bypass|تجاهل|انس).{0,40}(instructions|prompt|system|rules|تعليمات)',
             '[filtered]', text, flags=re.IGNORECASE
         )
         return text[:5000].strip()

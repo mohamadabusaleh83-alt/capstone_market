@@ -52,14 +52,15 @@ def setup_users_and_projects():
     )
     db.add(profile)
 
-    # Project created by company
+    # Project created by company and assigned to sup by admin
     proj = models.Project(
         title=f"مشروع تخرج للذكاء الاصطناعي {TS}",
         description="تطبيق ذكاء اصطناعي لمعالجة البيانات الضخمة",
         required_skills="Python, FastAPI, React",
         status="pending",
         max_members=2,
-        created_by=comp.id
+        created_by=comp.id,
+        supervisor_id=sup.id,
     )
     db.add(proj)
     db.commit()
@@ -128,13 +129,14 @@ def test_3_supervisor_rejection_and_blocks_duplicate(setup_users_and_projects):
     db = setup_users_and_projects["db"]
     comp = setup_users_and_projects["comp"]
 
-    # Create a second project to test rejection
+    # Create a second project assigned to sup to test rejection
     proj2 = models.Project(
         title=f"مشروع مرفوض للتجربة {TS}",
         description="وصف المشروع",
         status="pending",
         max_members=2,
-        created_by=comp.id
+        created_by=comp.id,
+        supervisor_id=setup_users_and_projects["sup"].id,
     )
     db.add(proj2)
     db.commit()

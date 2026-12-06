@@ -110,6 +110,7 @@ REGISTER_IP_LIMITER = SlidingWindowLimiter(_env_int("REGISTER_RATE_LIMIT", 10), 
 REPORT_UPLOAD_LIMITER = SlidingWindowLimiter(_env_int("REPORT_UPLOAD_RATE_LIMIT", 15), _env_int("REPORT_UPLOAD_RATE_WINDOW", 600))
 CV_UPLOAD_LIMITER = SlidingWindowLimiter(_env_int("CV_UPLOAD_RATE_LIMIT", 10), _env_int("CV_UPLOAD_RATE_WINDOW", 600))
 AI_ANALYZER_LIMITER = SlidingWindowLimiter(_env_int("AI_ANALYSIS_MAX_RPM", 10), _env_int("AI_ANALYSIS_WINDOW", 60))
+PASSWORD_CHANGE_LIMITER = SlidingWindowLimiter(_env_int("PASSWORD_CHANGE_RATE_LIMIT", 10), _env_int("PASSWORD_CHANGE_RATE_WINDOW", 900))
 
 
 def client_ip(request: Request) -> str:

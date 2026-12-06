@@ -19,8 +19,9 @@ def test_docs_page_loads_schema(client):
     assert client.get("/openapi.json").status_code == 200, "/docs HTML loads but its schema fetch fails"
 
 
-def test_analytics_overview_200(client):
-    r = client.get("/analytics/overview")
+def test_analytics_overview_200(api, client):
+    assert client.get("/analytics/overview").status_code == 401
+    r = api.call("supervisor", "GET", "/analytics/overview")
     assert r.status_code == 200, f"{r.status_code}: {r.text[:160]}"
 
 
@@ -91,7 +92,7 @@ def test_error_handler_does_not_reflect_arbitrary_origin(client):
 # ---------------- config / secrets ----------------
 
 def _boot_utils(env):
-    full = {k: v for k, v in os.environ.items() if k not in ("SECRET_KEY", "RENDER", "ENVIRONMENT")}
+    full = {k: v for k, v in os.environ.items() if k not in ("SECRET_KEY", "RENDER", "ENVIRONMENT", "DEV_INSECURE_KEY")}
     full.update(env)
     return subprocess.run([PY, "-c", "import utils"], cwd=BACKEND, env=full, capture_output=True, text=True)
 

@@ -46,6 +46,7 @@ def create_user(role: str, email_prefix: str) -> dict:
         db.close()
 
 def test_1_supervisor_approves_with_seats_and_blocks_duplicate_decision():
+    admin = create_user("admin", "adm_p2")
     supervisor = create_user("supervisor", "sup_p2")
     company = create_user("company", "comp_p2")
     
@@ -58,6 +59,14 @@ def test_1_supervisor_approves_with_seats_and_blocks_duplicate_decision():
     }, headers={"Authorization": f"Bearer {company['token']}"})
     assert proj_resp.status_code == 201, proj_resp.text
     proj_id = proj_resp.json()["id"]
+
+    # Admin assigns academic supervisor before approval
+    assign_resp = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
     
     # Doctor approves project and sets seats to 3
     appr_resp = client.put(f"/projects/{proj_id}/status", json={
@@ -92,6 +101,7 @@ def test_1_supervisor_approves_with_seats_and_blocks_duplicate_decision():
     assert "معتمد" in dup_rej.json()["detail"] or "already been approved" in dup_rej.json()["detail"].lower()
 
 def test_2_supervisor_rejection_stores_feedback_and_blocks_duplicate():
+    admin = create_user("admin", "adm_p2_rej")
     supervisor = create_user("supervisor", "sup_p2_rej")
     company = create_user("company", "comp_p2_rej")
     
@@ -104,6 +114,14 @@ def test_2_supervisor_rejection_stores_feedback_and_blocks_duplicate():
     }, headers={"Authorization": f"Bearer {company['token']}"})
     assert proj_resp.status_code == 201, proj_resp.text
     proj_id = proj_resp.json()["id"]
+
+    # Admin assigns academic supervisor
+    assign_resp = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
     
     # Doctor rejects project with feedback
     rej_reason = "Proposal lacks scientific foundation and hardware feasibility."
@@ -126,6 +144,7 @@ def test_2_supervisor_rejection_stores_feedback_and_blocks_duplicate():
     assert "مرفوض" in dup_rej.json()["detail"] or "already" in dup_rej.json()["detail"].lower()
 
 def test_3_full_application_lifecycle_seats_and_capacity_enforcement():
+    admin = create_user("admin", "adm_p2_seats")
     supervisor = create_user("supervisor", "sup_p2_seats")
     company = create_user("company", "comp_p2_seats")
     student1 = create_user("student", "stud1_p2")
@@ -141,6 +160,14 @@ def test_3_full_application_lifecycle_seats_and_capacity_enforcement():
     }, headers={"Authorization": f"Bearer {company['token']}"})
     assert proj_resp.status_code == 201, proj_resp.text
     proj_id = proj_resp.json()["id"]
+
+    # Admin assigns academic supervisor
+    assign_resp = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
     
     # Doctor approves with exactly 2 seats
     appr_resp = client.put(f"/projects/{proj_id}/status", json={
@@ -241,16 +268,29 @@ def test_3_full_application_lifecycle_seats_and_capacity_enforcement():
 def test_4_cv_access_strictly_supervisor_and_student():
     student = create_user("student", "cv_stud_p2")
     supervisor = create_user("supervisor", "cv_sup_p2")
+    other_supervisor = create_user("supervisor", "cv_osup_p2")
     company = create_user("company", "cv_comp_p2")
     
-    # Create StudentProfile with cv_key in DB for student
+    # Create StudentProfile with cv_key in DB and an assigned approved project + active application for supervisor
     db = SessionLocal()
     try:
         profile = StudentProfile(
             user_id=student["id"],
             cv_key="local:test_cv_key.pdf"
         )
-        db.add(profile)
+        proj = Project(
+            title="CV Supervised Project",
+            description="Project establishing academic relationship",
+            required_skills="Python",
+            status="approved",
+            max_members=3,
+            created_by=company["id"],
+            supervisor_id=supervisor["id"],
+        )
+        db.add_all([profile, proj])
+        db.commit()
+        db.refresh(proj)
+        db.add(Application(project_id=proj.id, student_id=student["id"], status="applied"))
         db.commit()
     finally:
         db.close()
@@ -260,10 +300,14 @@ def test_4_cv_access_strictly_supervisor_and_student():
     assert s_cv.status_code == 200
     assert "url" in s_cv.json()
     
-    # Supervisor accesses student CV -> 200 OK
+    # Supervisor supervising the student's applied project accesses CV -> 200 OK
     sup_cv = client.get(f"/users/{student['id']}/cv", headers={"Authorization": f"Bearer {supervisor['token']}"})
     assert sup_cv.status_code == 200
     assert "url" in sup_cv.json()
+
+    # Unrelated supervisor CANNOT access student CV -> 403 Forbidden
+    other_sup_cv = client.get(f"/users/{student['id']}/cv", headers={"Authorization": f"Bearer {other_supervisor['token']}"})
+    assert other_sup_cv.status_code == 403
     
     # Company attempts to access student CV -> 403 Forbidden
     comp_cv = client.get(f"/users/{student['id']}/cv", headers={"Authorization": f"Bearer {company['token']}"})

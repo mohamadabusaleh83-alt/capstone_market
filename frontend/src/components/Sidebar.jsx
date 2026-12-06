@@ -98,6 +98,8 @@ export default function Sidebar() {
           <div className="w-8 h-8 rounded-lg bg-white dark:bg-[#101E42] border border-slate-200 dark:border-[#2499F2]/30 flex items-center justify-center shrink-0 shadow-xs">
             {currentUser.role === 'company' ? (
               <Store className="w-4 h-4 text-[#2499F2] dark:text-[#28C8C0]" />
+            ) : currentUser.role === 'admin' ? (
+              <ShieldCheck className="w-4 h-4 text-[#2499F2] dark:text-[#28C8C0]" />
             ) : currentUser.role === 'supervisor' ? (
               <ShieldCheck className="w-4 h-4 text-amber-500 dark:text-amber-400" />
             ) : (
@@ -249,8 +251,80 @@ export default function Sidebar() {
           </div>
         )}
 
-        {/* 3. مسارات دور المشرف الأكاديمي والإدارة (Supervisor & Management) */}
-        {(currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
+        {/* 3. مسارات دور المشرف الأكاديمي والإدارة (Supervisor & Admin) */}
+        {currentUser.role === 'admin' && (
+          <div className="space-y-1">
+            <NavLink to="/dashboard" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <LayoutDashboard className="w-4 h-4 text-[#2499F2] dark:text-[#28C8C0]" />
+                <span>{t('admin_sidebar.overview')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/admin/supervisors" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-amber-500 dark:text-amber-400" />
+                <span>{t('admin_sidebar.supervisors')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/admin/users" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <Users className="w-4 h-4 text-[#2499F2]" />
+                <span>{t('admin_sidebar.users')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/supervisor/reviews" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-[#28C8C0] dark:text-[#77DCC1]" />
+                <span>{t('admin_sidebar.reviews')}</span>
+              </div>
+              {pendingProjectsCount > 0 && (
+                <span className="text-[10px] bg-amber-500 text-slate-950 px-2 py-0.5 rounded-full font-bold shadow-sm">
+                  {pendingProjectsCount}
+                </span>
+              )}
+            </NavLink>
+
+            <NavLink to="/manage/projects" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <FileSpreadsheet className="w-4 h-4 text-[#2499F2]" />
+                <span>{t('admin_sidebar.projects')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/manage/students" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <GraduationCap className="w-4 h-4 text-[#28C8C0]" />
+                <span>{t('admin_sidebar.students')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/manage/companies" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <Building2 className="w-4 h-4 text-amber-500" />
+                <span>{t('admin_sidebar.companies')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/supervisor/reports" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <FileText className="w-4 h-4 text-[#28C8C0]" />
+                <span>{t('admin_sidebar.reports')}</span>
+              </div>
+            </NavLink>
+
+            <NavLink to="/manage/logs" onClick={closeSidebarOnMobile} className={navLinkClass}>
+              <div className="flex items-center gap-2.5">
+                <Activity className="w-4 h-4 text-rose-500" />
+                <span>{t('admin_sidebar.logs')}</span>
+              </div>
+            </NavLink>
+          </div>
+        )}
+
+        {currentUser.role === 'supervisor' && (
           <div className="space-y-1">
             <NavLink to="/dashboard" onClick={closeSidebarOnMobile} className={navLinkClass}>
               <div className="flex items-center gap-2.5">
@@ -319,14 +393,6 @@ export default function Sidebar() {
                 <span>{isRtl ? 'سجل العمليات والنشاطات' : 'Activity Audit Log'}</span>
               </div>
             </NavLink>
-            {currentUser.role === 'admin' && (
-              <NavLink to="/admin/users" onClick={closeSidebarOnMobile} className={navLinkClass}>
-                <div className="flex items-center gap-2.5">
-                  <Users className="w-4 h-4 text-[#2499F2]" />
-                  <span>{isRtl ? 'المستخدمون والحسابات' : 'Users & Accounts'}</span>
-                </div>
-              </NavLink>
-            )}
           </div>
         )}
       </div>

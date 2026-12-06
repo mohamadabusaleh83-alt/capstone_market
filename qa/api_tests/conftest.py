@@ -28,6 +28,7 @@ ACCOUNTS = {
     "company": "qa_company@test.local",
     "company2": "qa_company2@test.local",
     "supervisor": "qa_supervisor@test.local",
+    "supervisor2": "qa_supervisor2@test.local",
     "admin": "qa_admin@test.local",
 }
 RUN = uuid.uuid4().hex[:6]
@@ -50,6 +51,16 @@ class Api:
     def __init__(self, client, tokens):
         self.client = client
         self.tokens = tokens
+        self._uids = {}
+
+    def uid(self, role):
+        if role not in self._uids:
+            self._uids[role] = self.me(role)["id"]
+        return self._uids[role]
+
+    def assign_supervisor(self, pid, supervisor_role="supervisor"):
+        sup_id = self.uid(supervisor_role) if supervisor_role else None
+        return self.call("admin", "PUT", f"/projects/{pid}/supervisor", json={"supervisor_id": sup_id})
 
     def headers(self, role):
         if role in (None, "anon"):
@@ -75,7 +86,8 @@ class Api:
         return self.call(role, "GET", "/me").json()
 
     # ---------- resource factories (all through the public API) ----------
-    def make_project(self, owner="company", status="approved", max_members=4, **extra):
+    def make_project(self, owner="company", status="approved", max_members=4,
+                     assign_supervisor=None, supervisor="supervisor", **extra):
         body = {
             "title": extra.pop("title", f"QA-{RUN} project {uuid.uuid4().hex[:4]}"),
             "description": "QA test project",
@@ -86,8 +98,15 @@ class Api:
         r = self.call(owner, "POST", "/projects/", json=body)
         assert r.status_code == 201, f"setup: create project failed {r.status_code} {r.text}"
         pid = r.json()["id"]
+        should_assign = (status != "pending") if assign_supervisor is None else bool(assign_supervisor)
+        assigned_role = owner if owner == "supervisor" else None
+        if should_assign and owner != "supervisor" and supervisor:
+            r_sup = self.assign_supervisor(pid, supervisor)
+            assert r_sup.status_code == 200, f"setup: assign supervisor failed {r_sup.status_code} {r_sup.text}"
+            assigned_role = supervisor
         if status != r.json()["status"]:
-            r2 = self.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": status})
+            actor = assigned_role or "admin"
+            r2 = self.call(actor, "PUT", f"/projects/{pid}/status", json={"status": status})
             assert r2.status_code == 200, f"setup: set status failed {r2.text}"
         return pid
 
@@ -102,11 +121,10 @@ class Api:
             body["feedback"] = feedback
         return self.call(role, "PUT", f"/applications/{app_id}/status", json=body)
 
-    def make_member(self, student, pid, company="company"):
-        """Full official flow: apply -> company nominates -> supervisor approves."""
+    def make_member(self, student, pid, company="company", supervisor="supervisor"):
+        """Official Phase 1+2 flow: student applies -> assigned supervisor (or admin) approves."""
         app_id = self.make_application(student, pid)
-        assert self.set_app_status(company, app_id, "accepted").status_code == 200
-        assert self.set_app_status("supervisor", app_id, "academically_approved").status_code == 200
+        assert self.set_app_status(supervisor, app_id, "academically_approved").status_code == 200
         return app_id
 
     def make_report(self, student, pid, title=None):

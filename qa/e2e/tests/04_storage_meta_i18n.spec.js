@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
-import { openAs, settle, shotName, writeResult, api, QA_DIR } from './helpers.js';
+import { openAs, settle, shotName, writeResult, api, API, QA_DIR } from './helpers.js';
 
 const SRC = path.resolve(QA_DIR, '..', 'frontend', 'src');
 
@@ -9,6 +9,14 @@ test.describe('data that lives only in localStorage', () => {
   test('favorites survive a login on another device', async ({ browser, request }) => {
     // Phase 3 (I-30): favorites are stored on the server; the test now checks the API and a second
     // browser context instead of localStorage keys.
+    const existing = (await api(request, 'student', 'GET', '/projects/')).body;
+    if (!existing.length) {
+      const created = await api(request, 'company', 'POST', '/projects/', { title: `QA Fav ${Date.now()}`, description: 'QA fav project', required_skills: 'Python' });
+      const pid = created.body?.id;
+      const supMe = (await api(request, 'supervisor', 'GET', '/me')).body;
+      await api(request, 'admin', 'PUT', `/projects/${pid}/supervisor`, { supervisor_id: supMe.id });
+      await api(request, 'supervisor', 'PUT', `/projects/${pid}/status`, { status: 'approved' });
+    }
     const before = (await api(request, 'student', 'GET', '/users/me/favorites')).body;
     for (const id of before) await api(request, 'student', 'DELETE', `/users/me/favorites/${id}`);
     const a = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -56,20 +64,22 @@ test.describe('data that lives only in localStorage', () => {
   });
 
   test('profile page does not save fake default values', async ({ page, request }) => {
-    const reg = await request.post('http://127.0.0.1:8000/users/', { data: { full_name: 'QA Fresh Company', email: `qa_fresh_${Date.now()}@example.com`, password: 'QaTest#2026', role: 'partner' } });
-    const email = (await reg.json()).email;
-    const tok = (await (await request.post('http://127.0.0.1:8000/login', { form: { username: email, password: 'QaTest#2026' } })).json()).access_token;
+    const reg = await request.post(`${API}/users/`, { data: { full_name: 'QA Fresh Company', email: `qa_fresh_${Date.now()}@example.com`, password: 'QaTest#2026', role: 'partner' } });
+    const regBody = await reg.json();
+    const email = regBody.email;
+    const tok = (await (await request.post(`${API}/login`, { form: { username: email, password: 'QaTest#2026' } })).json()).access_token;
     await page.goto('/about');
-    await page.evaluate(({ tok, email }) => {
+    await page.evaluate(({ tok, email, uid }) => {
       localStorage.setItem('token', tok); localStorage.setItem('app_language', 'en');
-      localStorage.setItem('app_user_role', JSON.stringify({ id: 0, name: 'QA Fresh Company', email, role: 'company', rawRole: 'partner' }));
-    }, { tok, email });
+      localStorage.setItem('app_user_role', JSON.stringify({ id: uid, name: 'QA Fresh Company', email, role: 'company', rawRole: 'partner' }));
+      localStorage.setItem(`has_seen_onboarding_guide_${uid}`, 'true');
+    }, { tok, email, uid: regBody.id || 0 });
     await page.goto('/profile'); await settle(page);
     const vals = await page.locator('input, textarea').evaluateAll((els) => els.map((e) => e.value).filter(Boolean));
     await page.screenshot({ path: shotName('profile_defaults_new_company'), fullPage: true });
     await page.getByRole('button', { name: /Save|حفظ/ }).first().click();
     await settle(page);
-    const me = await (await request.get('http://127.0.0.1:8000/users/me/profile', { headers: { Authorization: `Bearer ${tok}` } })).json();
+    const me = await (await request.get(`${API}/users/me/profile`, { headers: { Authorization: `Bearer ${tok}` } })).json();
     writeResult('profile_defaults', { prefilled: vals, savedProfile: me });
     expect(me.phone, `fake phone saved: ${me.phone}`).not.toBe('+970 599 000 000');
     expect(me.bio || '', 'fake bio saved').not.toMatch(/شركة رائدة/);

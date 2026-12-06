@@ -135,11 +135,13 @@ def test_2_projects_creation_and_approval_flow():
     project_ids = []
     try:
         comp = _db_create_user(db, full_name=f"شركة {tag}", email=f"co2_{tag}@capstone.ps", password="pass1234Password!", role="partner")
+        adm = _db_create_user(db, full_name=f"أدمن {tag}", email=f"adm2_{tag}@capstone.ps", password="pass1234Password!", role="admin")
         sup = _db_create_user(db, full_name=f"مشرف {tag}", email=f"sup2_{tag}@capstone.ps", password="pass1234Password!", role="supervisor")
         stu = _db_create_user(db, full_name=f"طالب {tag}", email=f"stu2_{tag}@capstone.ps", password="pass1234Password!", role="student")
-        user_ids = [comp.id, sup.id, stu.id]
+        user_ids = [comp.id, adm.id, sup.id, stu.id]
 
         company_token = _login(comp.email, "pass1234Password!")
+        admin_token = _login(adm.email, "pass1234Password!")
         supervisor_token = _login(sup.email, "pass1234Password!")
         student_token = _login(stu.email, "pass1234Password!")
 
@@ -162,7 +164,7 @@ def test_2_projects_creation_and_approval_flow():
         assert project["title"] == proj_payload["title"]
         assert project["status"] == "pending"
 
-        # 2. المشاريع قيد الانتظار (pending) مخفية عن الزوار المجهولين ومرئية لمالكها والمشرف فقط
+        # 2. المشاريع قيد الانتظار (pending) مخفية عن الزوار المجهولين والمشرف غير المعين، ومرئية لمالكها والأدمن
         anon_list_res = client.get("/projects/")
         assert anon_list_res.status_code == 200
         assert not any(p["id"] == project_id for p in anon_list_res.json())
@@ -171,7 +173,24 @@ def test_2_projects_creation_and_approval_flow():
         assert owner_list_res.status_code == 200
         assert any(p["id"] == project_id for p in owner_list_res.json())
 
-        # 3. اعتماد المشروع من المشرف الأكاديمي PUT /projects/{id}/status
+        # المشرف غير المعين لا يستطيع اعتماد المشروع (403)
+        unassigned_approve = client.put(
+            f"/projects/{project_id}/status",
+            json={"status": "approved"},
+            headers={"Authorization": f"Bearer {supervisor_token}"},
+        )
+        assert unassigned_approve.status_code == 403
+
+        # الأدمن يعين المشرف الأكاديمي على المشروع
+        assign_res = client.put(
+            f"/projects/{project_id}/supervisor",
+            json={"supervisor_id": sup.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert assign_res.status_code == 200, f"Assignment failed: {assign_res.text}"
+        assert assign_res.json()["supervisor_id"] == sup.id
+
+        # 3. اعتماد المشروع من المشرف الأكاديمي المعين PUT /projects/{id}/status
         approve_res = client.put(
             f"/projects/{project_id}/status",
             json={"status": "approved"},

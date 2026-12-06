@@ -349,6 +349,7 @@ def test_sec04_analytics_users_and_report_consistency():
         admin = _create_user(db, email=f"sec04_adm_{tag}@example.com", role="admin", full_name="Adm")
         comp = _create_user(db, email=f"sec04_co_{tag}@example.com", role="partner", full_name="Co")
         stu_active = _create_user(db, email=f"sec04_st1_{tag}@example.com", role="student", full_name="ActiveStu")
+        stu_unrelated = _create_user(db, email=f"sec04_stu_{tag}@example.com", role="student", full_name="UnrelatedStu")
         stu_inactive = _create_user(
             db, email=f"sec04_st2_{tag}@example.com", role="student", full_name="InactiveStu", is_active=False
         )
@@ -360,24 +361,7 @@ def test_sec04_analytics_users_and_report_consistency():
         assert client.get("/analytics/overview", headers=_auth_headers(sup)).status_code == 200
         assert client.get("/analytics/overview", headers=_auth_headers(admin)).status_code == 200
 
-        # 2. GET /users/ excludes admin & inactive accounts for supervisors
-        assert client.get("/users/", headers=_auth_headers(stu_active)).status_code == 403
-        assert client.get("/users/?role=admin", headers=_auth_headers(sup)).status_code == 403
-
-        r_sup_users = client.get("/users/", headers=_auth_headers(sup))
-        assert r_sup_users.status_code == 200
-        sup_user_emails = {u["email"] for u in r_sup_users.json()}
-        assert stu_active.email in sup_user_emails
-        assert admin.email not in sup_user_emails
-        assert stu_inactive.email not in sup_user_emails
-
-        r_adm_users = client.get("/users/", headers=_auth_headers(admin))
-        assert r_adm_users.status_code == 200
-        adm_user_emails = {u["email"] for u in r_adm_users.json()}
-        assert admin.email in adm_user_emails
-        assert stu_inactive.email in adm_user_emails
-
-        # 3. Student creator of approved project can submit report & gets can_review=False
+        # 2. Student creator of approved project can submit report & gets can_review=False
         stu_proj = models.Project(
             title=f"Student Approved {tag}",
             description="Student project",
@@ -390,6 +374,25 @@ def test_sec04_analytics_users_and_report_consistency():
         db.add(stu_proj)
         db.commit()
         db.refresh(stu_proj)
+
+        # 3. GET /users/ excludes admin, inactive, and unrelated students for supervisors (P2-02-B isolation)
+        assert client.get("/users/", headers=_auth_headers(stu_active)).status_code == 403
+        assert client.get("/users/?role=admin", headers=_auth_headers(sup)).status_code == 403
+
+        r_sup_users = client.get("/users/", headers=_auth_headers(sup))
+        assert r_sup_users.status_code == 200
+        sup_user_emails = {u["email"] for u in r_sup_users.json()}
+        assert stu_active.email in sup_user_emails
+        assert stu_unrelated.email not in sup_user_emails
+        assert admin.email not in sup_user_emails
+        assert stu_inactive.email not in sup_user_emails
+
+        r_adm_users = client.get("/users/", headers=_auth_headers(admin))
+        assert r_adm_users.status_code == 200
+        adm_user_emails = {u["email"] for u in r_adm_users.json()}
+        assert admin.email in adm_user_emails
+        assert stu_unrelated.email in adm_user_emails
+        assert stu_inactive.email in adm_user_emails
 
         rep_res = client.post(
             "/reports/",
@@ -669,7 +672,7 @@ def test_fix01_row_lock_populates_existing_refreshes_stale_identity_map(monkeypa
             status="approved",
             max_members=2,
             created_by=comp.id,
-            supervisor_id=None,
+            supervisor_id=sup1.id,
         )
         db.add(proj)
         db.commit()

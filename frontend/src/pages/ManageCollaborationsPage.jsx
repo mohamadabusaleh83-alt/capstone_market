@@ -13,7 +13,7 @@ import {
 
 export default function ManageCollaborationsPage() {
   const { t } = useTranslation();
-  const { rawProjects, applications, isRtl, showToast } = useApp();
+  const { rawProjects, applications, isRtl } = useApp();
 
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -34,10 +34,6 @@ export default function ManageCollaborationsPage() {
         };
       });
   }, [applications, rawProjects, isRtl]);
-
-  const handleEndorse = (_id) => {
-    showToast(isRtl ? 'تمت المصادقة الأكاديمية على اتفاقية التعاون بنجاح!' : 'Collaboration officially endorsed!', 'success');
-  };
 
   const filtered = collabList.filter(
     (c) =>
@@ -145,13 +141,12 @@ export default function ManageCollaborationsPage() {
                   </td>
                   <td className="py-3.5 px-4 text-end">
                     {item.supervisorEndorsement === 'pending' ? (
-                      <button
-                        type="button"
-                        onClick={() => handleEndorse(item.id)}
-                        className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#2499F2] to-[#28C8C0] text-[#101E42] font-black text-[11px] shadow-sm transition cursor-pointer active:scale-95"
+                      <Link
+                        to="/supervisor/reviews"
+                        className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#2499F2] to-[#28C8C0] text-[#101E42] font-black text-[11px] shadow-sm transition cursor-pointer inline-block"
                       >
-                        {isRtl ? 'مصادقة واعتماد' : 'Endorse'}
-                      </button>
+                        {isRtl ? 'مراجعة في الاعتمادات' : 'Review in Approvals'}
+                      </Link>
                     ) : (
                       <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold">
                         ✓ {isRtl ? 'معتمد رسمياً' : 'Certified'}

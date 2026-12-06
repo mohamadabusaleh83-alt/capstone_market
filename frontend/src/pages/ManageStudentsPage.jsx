@@ -21,14 +21,18 @@ export default function ManageStudentsPage() {
   const [majorFilter, setMajorFilter] = useState('all');
 
   const filtered = studentsList.filter((st) => {
+    const q = searchTerm.toLowerCase();
     const matchesSearch =
-      st.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      !q ||
+      st.name.toLowerCase().includes(q) ||
       st.academicId.includes(searchTerm) ||
-      (st.major && st.major.toLowerCase().includes(searchTerm.toLowerCase()));
+      (st.email && st.email.toLowerCase().includes(q)) ||
+      (st.projectTitle && st.projectTitle.toLowerCase().includes(q)) ||
+      (st.major && st.major.toLowerCase().includes(q));
 
     let matchesType = true;
     if (filterType === 'linked') matchesType = !st.isFree;
-    else if (filterType === 'free') matchesType = st.isFree;
+    else if (filterType === 'free') matchesType = Boolean(st.isFree);
 
     let matchesMajor = true;
     if (majorFilter !== 'all') {
@@ -165,7 +169,13 @@ export default function ManageStudentsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-              {filtered.map((st) => (
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {isRtl ? 'لا يوجد طلاب مطابقون لمعايير البحث الحالية' : 'No matching students found'}
+                  </td>
+                </tr>
+              ) : filtered.map((st) => (
                 <tr
                   key={st.id}
                   className="hover:bg-slate-50/80 dark:hover:bg-[#152550]/40 transition-colors"
@@ -185,7 +195,11 @@ export default function ManageStudentsPage() {
                     <div className="text-[10px] text-[#2499F2] font-semibold">{st.course}</div>
                   </td>
                   <td className="py-3.5 px-4 max-w-xs truncate text-slate-800 dark:text-slate-200 font-medium">
-                    {st.projectTitle}
+                    {st.projectTitle || (
+                      <span className="text-slate-400 font-normal">
+                        {isRtl ? 'غير مرتبط بمشروع' : 'No project'}
+                      </span>
+                    )}
                   </td>
                   <td className="py-3.5 px-4 text-center">
                     <span

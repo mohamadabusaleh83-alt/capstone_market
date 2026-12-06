@@ -426,6 +426,7 @@ export function AppProvider({ children }) {
               supervisor_id: p.supervisor_id || null,
               supervisor_name: p.supervisor_name || null,
               supervisor_feedback: p.supervisor_feedback || null,
+              ai_analysis: p.ai_analysis || null,
               seats: totalSeats,
               total_seats: totalSeats,
               maxMembers: totalSeats,
@@ -742,11 +743,37 @@ export function AppProvider({ children }) {
     };
   }, [currentUser, fetchNotifications]);
 
-  // الطالب "حر" إذا لم يكن عضواً معتمداً في أي مشروع (من بيانات الطلبات الحقيقية)
-  const studentsWithStatus = useMemo(() => studentsList.map((st) => ({
-    ...st,
-    isFree: !applications.some((a) => a.student_id === st.id && ['academically_approved', 'accepted'].includes(a.status))
-  })), [studentsList, applications]);
+  // الطالب "حر" إذا لم يكن عضواً معتمداً في أي مشروع (من بيانات الطلبات أو المشاريع المعتمدة الحقيقية)
+  const studentsWithStatus = useMemo(() => studentsList.map((st) => {
+    const acceptedApp = applications.find((a) => {
+      if (a.student_id !== st.id) return false;
+      const appStatus = (a.status || '').toLowerCase();
+      if (!['academically_approved', 'accepted'].includes(appStatus)) return false;
+      const linkedProj = rawProjects.find((p) => p.id === a.project_id);
+      return !linkedProj || ['approved', 'academically_approved'].includes((linkedProj.status || '').toLowerCase());
+    });
+    const createdApprovedProj = !acceptedApp
+      ? rawProjects.find(
+          (p) =>
+            p.created_by === st.id &&
+            ['approved', 'academically_approved'].includes((p.status || '').toLowerCase())
+        )
+      : null;
+    const assignedProjFromApp = acceptedApp
+      ? rawProjects.find((p) => p.id === acceptedApp.project_id)
+      : null;
+    const realProjectTitle =
+      assignedProjFromApp?.title ||
+      acceptedApp?.project_title ||
+      createdApprovedProj?.title ||
+      '';
+
+    return {
+      ...st,
+      projectTitle: realProjectTitle,
+      isFree: !acceptedApp && !createdApprovedProj
+    };
+  }), [studentsList, applications, rawProjects]);
 
   // حساب نسبة التطابق الذكية ودمج تقييمات الذكاء الاصطناعي الصادرة من الباك إند
   const matchedProjects = useMemo(() => {
@@ -872,6 +899,28 @@ export function AppProvider({ children }) {
   const [chatMessages, setChatMessages] = useState([]);
   const [isFetchingChat, setIsFetchingChat] = useState(false);
   const [isSendingChat, setIsSendingChat] = useState(false);
+
+  // مسح كافة البيانات الخاصة المخزنة في الذاكرة عند تسجيل الخروج أو فقدان الجلسة (P2-12)
+  useEffect(() => {
+    if (!currentUser) {
+      projectsMemoryCache = null;
+      setApplications([]);
+      setReportsTimeline([]);
+      setStudentsList([]);
+      setNotifications([]);
+      setNotificationsTotal(0);
+      setMyProject(null);
+      setRecommendedProjects([]);
+      setFavorites([]);
+      setChatMessages([]);
+      setActiveChatProject(null);
+      setSelectedProject(null);
+      setShowApplicationsModal(false);
+      setApplicationsModalProjectId(null);
+      setIsCreateModalOpen(false);
+      setIsApplyModalOpen(false);
+    }
+  }, [currentUser]);
 
   const fetchProjectMessages = useCallback(async (projectId, conversationType = 'company_student', studentId = null) => {
     if (!projectId) return;
@@ -1045,6 +1094,34 @@ export function AppProvider({ children }) {
       throw err;
     }
   }, [apiFetch, fetchProjects, fetchNotifications, translateErrorMessage, isRtl, showToast, t]);
+
+  // ==========================================
+  // تعيين أو تغيير المشرف الأكاديمي للمشروع (للأدمن فقط - P2-02-E)
+  // ==========================================
+  const assignProjectSupervisor = useCallback(async (projectId, supervisorId) => {
+    try {
+      const res = await apiFetch(`/projects/${projectId}/supervisor`, {
+        method: 'PUT',
+        body: JSON.stringify({ supervisor_id: supervisorId ?? null })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(translateErrorMessage(errData.detail || (isRtl ? 'تعذر تحديث المشرف الأكاديمي.' : 'Could not update supervisor assignment.')));
+      }
+      await fetchProjects();
+      fetchNotifications();
+      showToast(
+        supervisorId
+          ? (isRtl ? 'تم تعيين المشرف الأكاديمي للمشروع بنجاح' : 'Academic supervisor assigned successfully')
+          : (isRtl ? 'تمت إزالة تعيين المشرف الأكاديمي' : 'Supervisor assignment cleared'),
+        'success'
+      );
+      return true;
+    } catch (err) {
+      showToast(`${isRtl ? 'خطأ' : 'Error'}: ${err.message}`, 'error');
+      throw err;
+    }
+  }, [apiFetch, fetchProjects, fetchNotifications, translateErrorMessage, isRtl, showToast]);
 
   // ==========================================
   // تحديد وتعديل عدد مقاعد المشروع من المشرف
@@ -1268,8 +1345,12 @@ export function AppProvider({ children }) {
       if (!res.ok || !data.url) {
         throw new Error(data.detail || (isRtl ? 'تعذر فتح الملف' : 'Could not open the file'));
       }
-      const url = data.url.startsWith('/') ? `${API_URL}${data.url}` : data.url;
-      window.open(url, '_blank', 'noopener');
+      const rawUrl = String(data.url).trim();
+      const url = rawUrl.startsWith('/') ? `${API_URL}${rawUrl}` : rawUrl;
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error(isRtl ? 'رابط الملف غير آمن' : 'Unsafe file URL');
+      }
+      window.open(url, '_blank', 'noopener,noreferrer');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1366,6 +1447,7 @@ export function AppProvider({ children }) {
         createProject,
         approveProject,
         updateProjectStatus: approveProject,
+        assignProjectSupervisor,
         updateProjectSeats,
         deleteProject,
         refreshAllData,

@@ -45,6 +45,7 @@ QA_USERS = [
     {"email": "qa_company@test.local", "full_name": "QA Company One", "role": "partner"},
     {"email": "qa_company2@test.local", "full_name": "QA Company Two", "role": "partner"},
     {"email": "qa_supervisor@test.local", "full_name": "QA Supervisor", "role": "supervisor"},
+    {"email": "qa_supervisor2@test.local", "full_name": "QA Supervisor Two", "role": "supervisor"},
     {"email": "qa_admin@test.local", "full_name": "QA Admin", "role": "admin"},
 ]
 

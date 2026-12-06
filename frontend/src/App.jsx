@@ -38,6 +38,7 @@ import ManageCompaniesPage from './pages/ManageCompaniesPage';
 import ManageCollaborationsPage from './pages/ManageCollaborationsPage';
 import ActivityLogsPage from './pages/ActivityLogsPage';
 import AdminUsersPage from './pages/AdminUsersPage';
+import AdminSupervisorsPage from './pages/AdminSupervisorsPage';
 
 export default function App() {
   return (
@@ -132,7 +133,7 @@ export default function App() {
                 <Route path="/teams" element={<TeamsHubPage />} />
               </Route>
 
-              {/* 5. إدارة المستخدمين (الأدمن فقط) */}
+              {/* 5. إدارة المستخدمين والمشرفين (الأدمن فقط) */}
               <Route
                 element={
                   <ProtectedRoute allowedRoles={['admin']}>
@@ -140,7 +141,9 @@ export default function App() {
                   </ProtectedRoute>
                 }
               >
+                <Route path="/admin" element={<DashboardPage />} />
                 <Route path="/admin/users" element={<AdminUsersPage />} />
+                <Route path="/admin/supervisors" element={<AdminSupervisorsPage />} />
               </Route>
 
               {/* صفحة 404 لأي مسار غير معرّف داخل التطبيق */}

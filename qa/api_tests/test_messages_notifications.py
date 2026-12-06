@@ -81,35 +81,38 @@ def test_message_html_stored_verbatim(api):
 
 def test_notif_on_application_to_owner(api):
     pid = api.make_project("company")
-    b = snap(api, "company")
+    b_co = snap(api, "company")
+    b_sup = snap(api, "supervisor")
+    b_sup2 = snap(api, "supervisor2")
     api.make_application("student", pid)
-    assert new_notifs(api, "company", b)
+    assert not new_notifs(api, "company", b_co), "company must not receive student application notifications"
+    assert new_notifs(api, "supervisor", b_sup), "assigned supervisor was not notified on new application"
+    assert not new_notifs(api, "supervisor2", b_sup2), "unrelated supervisor was notified"
 
 
 def test_notif_on_company_accept_to_student_and_supervisor(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    bs, bv = snap(api, "student"), snap(api, "supervisor")
-    api.set_app_status("company", a, "accepted")
+    assert api.set_app_status("company", a, "accepted").status_code == 403
+    bs = snap(api, "student")
+    assert api.set_app_status("supervisor", a, "academically_approved").status_code == 200
     assert new_notifs(api, "student", bs)
-    assert new_notifs(api, "supervisor", bv)
 
 
 def test_notif_on_rejection_to_student(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
     b = snap(api, "student")
-    api.set_app_status("company", a, "rejected")
+    api.set_app_status("supervisor", a, "rejected")
     assert new_notifs(api, "student", b)
 
 
 def test_notif_on_academic_approval_to_student_and_company(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    api.set_app_status("company", a, "accepted")
     bs, bc = snap(api, "student"), snap(api, "company")
     api.set_app_status("supervisor", a, "academically_approved")
-    assert new_notifs(api, "student", bs) and new_notifs(api, "company", bc)
+    assert new_notifs(api, "student", bs) and not new_notifs(api, "company", bc)
 
 
 def test_notif_on_message_to_owner(api):
@@ -146,16 +149,23 @@ def test_notif_on_report_review_to_student(api):
 
 
 def test_notif_on_project_approval_to_owner(api):
-    pid = api.make_project("company", status="pending")
+    pid = api.make_project("company", status="pending", assign_supervisor=True)
     b = snap(api, "company")
     api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "approved"})
     assert new_notifs(api, "company", b), "no notification when a project is approved"
 
 
 def test_notif_on_new_pending_project_to_supervisors(api):
-    b = snap(api, "supervisor")
-    api.make_project("company", status="pending")
-    assert new_notifs(api, "supervisor", b), "supervisors are not told a project awaits approval"
+    b_adm = snap(api, "admin")
+    b_sup1 = snap(api, "supervisor")
+    b_sup2 = snap(api, "supervisor2")
+    pid = api.make_project("company", status="pending", assign_supervisor=False)
+    assert new_notifs(api, "admin", b_adm), "admins are not told an unassigned project awaits assignment/approval"
+    assert not new_notifs(api, "supervisor", b_sup1), "unrelated supervisor notified before assignment"
+    assert not new_notifs(api, "supervisor2", b_sup2), "unrelated supervisor2 notified before assignment"
+    api.assign_supervisor(pid, "supervisor")
+    assert new_notifs(api, "supervisor", b_sup1), "assigned supervisor was not notified on assignment"
+    assert not new_notifs(api, "supervisor2", b_sup2), "unassigned supervisor2 notified about supervisor1's assignment"
 
 
 def test_notification_links_point_to_existing_routes(api):
@@ -177,22 +187,21 @@ def test_notification_links_point_to_existing_routes(api):
 def test_mark_own_read(api):
     pid = api.make_project("company")
     api.make_application("student", pid)
-    n = api.notifications("company")[0]
-    r = api.call("company", "PUT", f"/notifications/{n['id']}/read")
+    n = [x for x in api.notifications("supervisor") if x["project_id"] == pid][0]
+    r = api.call("supervisor", "PUT", f"/notifications/{n['id']}/read")
     assert r.status_code == 200 and r.json()["is_read"] is True
 
 
 def test_cannot_mark_other_users_notification(api):
     pid = api.make_project("company")
     api.make_application("student", pid)
-    n = api.notifications("company")[0]
-    for role in ("student", "company2", "supervisor", "admin"):
-        assert api.call(role, "PUT", f"/notifications/{n['id']}/read").status_code == 404
+    n = [x for x in api.notifications("supervisor") if x["project_id"] == pid][0]
+    for role in ("student", "company", "company2", "supervisor2", "admin"):
+        assert api.call(role, "PUT", f"/notifications/{n['id']}/read").status_code in (403, 404)
 
 
 def test_read_all_only_affects_self(api):
-    pid = api.make_project("company")
-    api.make_application("student", pid)       # unread for company
+    pid = api.make_project("company")  # unread project approval notif for company
     api.call("student", "PUT", "/notifications/read-all")
     assert any(not n["is_read"] for n in api.notifications("company"))
     api.call("company", "PUT", "/notifications/read-all")
@@ -214,15 +223,15 @@ def test_errors_and_notifications_follow_accept_language(api):
     assert "غير موجود" in r.json()["detail"]
     pid = api.make_project("company")
     api.make_application("student", pid)
-    n_en = api.call("company", "GET", "/notifications", headers=en).json()[0]
-    n_ar = api.call("company", "GET", "/notifications").json()[0]
-    assert n_en["title"] == "New application" and n_ar["title"] == "طلب انضمام جديد"
+    n_en = [x for x in api.call("supervisor", "GET", "/notifications", headers=en).json() if x["project_id"] == pid][0]
+    n_ar = [x for x in api.call("supervisor", "GET", "/notifications").json() if x["project_id"] == pid][0]
+    assert "New project application" in n_en["title"] and "طلب انضمام جديد" in n_ar["title"]
     assert n_en["project_id"] == pid
 
 
 def test_deleting_project_removes_its_notifications(api):
     pid = api.make_project("company")
     api.make_application("student", pid)
-    assert any(n["project_id"] == pid for n in api.notifications("company"))
-    api.call("company", "DELETE", f"/projects/{pid}")
-    assert not any(n["project_id"] == pid for n in api.notifications("company"))
+    assert any(n["project_id"] == pid for n in api.notifications("supervisor"))
+    api.call("admin", "DELETE", f"/projects/{pid}")
+    assert not any(n["project_id"] == pid for n in api.notifications("supervisor"))

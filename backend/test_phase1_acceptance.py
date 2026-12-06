@@ -24,6 +24,7 @@ import schemas
 import utils
 import ai_matcher
 from main import (
+    assign_project_supervisor,
     create_project,
     update_project,
     update_project_seats,
@@ -63,6 +64,14 @@ def test_e2e_phase1_acceptance_workflows():
         role="partner",
         token_version=0
     )
+    # 1.5. حساب مدير النظام (لتعيين المشرف الأكاديمي)
+    admin = models.User(
+        full_name="مدير النظام للاختبار",
+        email="admin_e2e@capstone.ps",
+        password_hash=utils.hash_password("AdminPass2026!"),
+        role="admin",
+        token_version=0
+    )
     # 2. حساب المشرف الأكاديمي
     supervisor = models.User(
         full_name="د. المشرف المعتمد",
@@ -89,7 +98,7 @@ def test_e2e_phase1_acceptance_workflows():
         skills="Python, Machine Learning, SQL, Pandas",
         token_version=0
     )
-    db.add_all([company, supervisor, student_web, student_ai])
+    db.add_all([company, admin, supervisor, student_web, student_ai])
     db.commit()
 
     # إنشاء ملفات الطلاب الأكاديمية
@@ -136,15 +145,32 @@ def test_e2e_phase1_acceptance_workflows():
     assert "أساطيل التوزيع" in created_project.title
 
     # ==========================================
-    # سير العمل 3: المشرف الأكاديمي يتلقى إشعاراً بالمشروع المعلق
+    # سير العمل 3: الإدارة تتلقى إشعار المشروع المعلق وتعيّن المشرف الأكاديمي (دون تسريب لمشرف غير معيّن)
     # ==========================================
+    admin_notification = db.query(models.Notification).filter(
+        models.Notification.user_id == admin.id,
+        models.Notification.project_id == created_project.id
+    ).first()
+    assert admin_notification is not None, "Admin must receive notification for unassigned pending project"
+    assert "بانتظار الاعتماد" in admin_notification.title
+
+    assert db.query(models.Notification).filter(
+        models.Notification.user_id == supervisor.id,
+        models.Notification.project_id == created_project.id
+    ).first() is None
+
+    assign_project_supervisor(
+        id=created_project.id,
+        payload=schemas.ProjectSupervisorAssign(supervisor_id=supervisor.id),
+        db=db,
+        current_user=admin
+    )
+
     supervisor_notification = db.query(models.Notification).filter(
         models.Notification.user_id == supervisor.id,
         models.Notification.project_id == created_project.id
     ).first()
-
-    assert supervisor_notification is not None, "Academic supervisor must receive notification"
-    assert "بانتظار الاعتماد" in supervisor_notification.title
+    assert supervisor_notification is not None, "Assigned supervisor must receive assignment notification"
     assert created_project.title in supervisor_notification.message
 
     # ==========================================

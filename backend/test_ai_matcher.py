@@ -390,7 +390,14 @@ def test_company_create_project_without_skills_and_seats():
         role="partner",
         token_version=0
     )
-    # إنشاء مشرف أكاديمي
+    # إنشاء مسؤول نظام ومشرف أكاديمي
+    admin_user = models.User(
+        full_name="مدير النظام",
+        email="admin_matcher@example.com",
+        password_hash=utils.hash_password("Pass123!"),
+        role="admin",
+        token_version=0
+    )
     supervisor = models.User(
         full_name="د. المشرف الأكاديمي",
         email="academic_sup@example.com",
@@ -398,7 +405,7 @@ def test_company_create_project_without_skills_and_seats():
         role="supervisor",
         token_version=0
     )
-    db.add_all([company, supervisor])
+    db.add_all([company, admin_user, supervisor])
     db.commit()
 
     # 2. الشركة تطرح فرصة مشروع بدون مهارات تقنية وبدون تحديد مخصص للمقاعد
@@ -419,15 +426,31 @@ def test_company_create_project_without_skills_and_seats():
     assert "تتبع سلاسل التوريد" in created_project.title
     assert created_project.required_skills == ""
 
-    # التحقق من إشعار المشرفين الأكاديميين بانتظار الاعتماد
-    notif = db.query(models.Notification).filter(
+    # التحقق من إشعار الإدارة بانتظار التعيين والاعتماد وعدم تسريبه لمشرفين غير معينين
+    admin_notif = db.query(models.Notification).filter(
+        models.Notification.user_id == admin_user.id,
+        models.Notification.project_id == created_project.id
+    ).first()
+    assert admin_notif is not None
+    assert "بانتظار الاعتماد" in admin_notif.title
+
+    unassigned_sup_notif = db.query(models.Notification).filter(
         models.Notification.user_id == supervisor.id,
         models.Notification.project_id == created_project.id
     ).first()
-    assert notif is not None
-    assert "بانتظار الاعتماد" in notif.title
+    assert unassigned_sup_notif is None
 
-    # 3. المشرف الأكاديمي وحده هو المخول بتحديد المقاعد الرسمية للمشروع
+    # الأدمن يعيّن المشرف الأكاديمي رسمياً للمشروع قبل إدارة المقاعد
+    from main import assign_project_supervisor
+    assigned = assign_project_supervisor(
+        id=created_project.id,
+        payload=schemas.ProjectSupervisorAssign(supervisor_id=supervisor.id),
+        db=db,
+        current_user=admin_user,
+    )
+    assert assigned.supervisor_id == supervisor.id
+
+    # 3. المشرف الأكاديمي المعيَّن يحدد المقاعد الرسمية للمشروع
     seats_payload = schemas.ProjectSeatsUpdate(seats=3)
     updated_project = update_project_seats(
         id=created_project.id,

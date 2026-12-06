@@ -63,6 +63,14 @@ def setup_notification_test_environment():
     assert p_resp.status_code == 201
     proj_id = p_resp.json()["id"]
 
+    # 1.5 Admin assigns supervisor
+    assign_resp = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
+
     # 2. Supervisor approves project and sets seats to 3
     appr_resp = client.put(f"/projects/{proj_id}/status", json={
         "status": "approved",
@@ -151,6 +159,7 @@ def test_2_notification_on_application_approval_and_rejection():
 
 
 def test_3_notification_on_project_decision():
+    admin = create_user("admin", "adm_dec")
     supervisor = create_user("supervisor", "sup_dec")
     company = create_user("company", "comp_dec")
 
@@ -162,12 +171,21 @@ def test_3_notification_on_project_decision():
         "max_members": 4
     }, headers={"Authorization": f"Bearer {company['token']}"}).json()
 
+    # Admin assigns supervisor
+    assign_resp = client.put(
+        f"/projects/{p['id']}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
+
     # Supervisor approves project
-    client.put(f"/projects/{p['id']}/status", json={
+    appr_resp = client.put(f"/projects/{p['id']}/status", json={
         "status": "approved",
         "feedback": "Project approved.",
         "seats": 4
     }, headers={"Authorization": f"Bearer {supervisor['token']}"})
+    assert appr_resp.status_code == 200, appr_resp.text
 
     # Company receives project approval notification
     c_notifs = client.get("/notifications", headers={"Authorization": f"Bearer {company['token']}"}).json()

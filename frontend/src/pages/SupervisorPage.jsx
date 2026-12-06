@@ -37,13 +37,14 @@ import { STANDARDIZED_IT_MAJORS, matchStandardMajor } from '../api/majors';
 
 export default function SupervisorPage() {
   const { t } = useTranslation();
-  const { currentUser } = useAuth();
+  const { currentUser, apiFetch } = useAuth();
   const {
     rawProjects,
     applications = [],
     fetchProjects: appFetchProjects,
     fetchApplications,
     approveProject,
+    assignProjectSupervisor,
     updateProjectSeats,
     deleteProject,
     updateApplicationStatus,
@@ -55,6 +56,8 @@ export default function SupervisorPage() {
 
   const [loading, setLoading] = useState(true);
   const [localProjects, setLocalProjects] = useState([]);
+  const [supervisorsList, setSupervisorsList] = useState([]);
+  const [supervisorAssignMap, setSupervisorAssignMap] = useState({});
   const [reviewFilterStatus, setReviewFilterStatus] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
   const [searchQuery, setSearchQuery] = useState('');
   const [appFeedbackMap, setAppFeedbackMap] = useState({});
@@ -119,7 +122,9 @@ export default function SupervisorPage() {
                 : [],
               created_by: p.created_by,
               supervisor_id: p.supervisor_id || null,
+              supervisor_name: p.supervisor_name || null,
               supervisor_feedback: p.supervisor_feedback || null,
+              ai_analysis: p.ai_analysis || null,
               seats: totalSeats,
               total_seats: totalSeats,
               maxMembers: totalSeats,
@@ -159,6 +164,38 @@ export default function SupervisorPage() {
       loadSupervisorData();
     }
   }, [rawProjects, loadSupervisorData]);
+
+  // جلب المشرفين النشطين للأدمن لتعيينهم على المشاريع
+  useEffect(() => {
+    if (currentUser?.role !== 'admin' || !apiFetch) {
+      setSupervisorsList([]);
+      return;
+    }
+    let mounted = true;
+    apiFetch('/admin/users?role=supervisor&limit=200')
+      .then((res) => (res && res.ok ? res.json() : []))
+      .then((data) => {
+        if (mounted && Array.isArray(data)) {
+          setSupervisorsList(data.filter((u) => u.is_active !== false));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [currentUser?.role, apiFetch]);
+
+  const handleAssignSupervisor = async (projectId) => {
+    if (!assignProjectSupervisor) return;
+    const rawVal = supervisorAssignMap[projectId];
+    const targetId = rawVal === '' ? null : rawVal ? parseInt(rawVal, 10) : null;
+    try {
+      await assignProjectSupervisor(projectId, targetId);
+      await loadSupervisorData();
+    } catch {
+      // Handled in context
+    }
+  };
 
   // ========================================================
   // 3. إجراءات المشرف الأكاديمي (اعتماد ترشيحات ومشاريع)
@@ -296,10 +333,10 @@ export default function SupervisorPage() {
     }
   };
 
-  // المشرف يدير المشاريع غير المسندة أو المسندة إليه فقط (الأدمن يدير الكل) - مطابق لقواعد الخادم
+  // المشرف يدير المشاريع المسندة إليه صراحةً فقط، بينما الأدمن يدير كل المشاريع (مطابق لقواعد الخادم)
   const canManage = useCallback((project) => {
     if (currentUser?.role === 'admin') return true;
-    return !project?.supervisor_id || project.supervisor_id === currentUser?.id;
+    return Boolean(project?.supervisor_id && project.supervisor_id === currentUser?.id);
   }, [currentUser?.role, currentUser?.id]);
 
   const canManageApp = useCallback((app) => {
@@ -309,7 +346,7 @@ export default function SupervisorPage() {
 
   const assignedElsewhereNote = (
     <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-      {isRtl ? 'مسند لمشرف آخر - للاطلاع فقط' : 'Assigned to another supervisor - view only'}
+      {isRtl ? 'مقيد بالمشرف المعين أو بانتظار تعيين الإدارة' : 'Restricted to explicitly assigned supervisor'}
     </p>
   );
 
@@ -1001,8 +1038,30 @@ export default function SupervisorPage() {
                   )}
                 </div>
 
-                {/* أزرار الإجراءات والاعتماد الفوري للمشرف */}
+                {/* أزرار الإجراءات والاعتماد الفوري للمشرف والإدارة */}
                 <div className="pt-4 border-t border-slate-100 dark:border-[#2499F2]/15 space-y-2">
+                  {currentUser?.role === 'admin' && (
+                    <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-[#0B152E] border border-slate-200 dark:border-white/10">
+                      <select
+                        value={supervisorAssignMap[project.id] ?? (project.supervisor_id ? String(project.supervisor_id) : '')}
+                        onChange={(e) => setSupervisorAssignMap((prev) => ({ ...prev, [project.id]: e.target.value }))}
+                        aria-label={isRtl ? 'تعيين المشرف الأكاديمي' : 'Assign Academic Supervisor'}
+                        className="flex-1 bg-white dark:bg-[#101E42] border border-slate-300 dark:border-white/10 rounded-lg px-2 py-1 text-xs text-slate-800 dark:text-white focus:outline-none focus:border-[#2499F2]"
+                      >
+                        <option value="">{isRtl ? 'بدون مشرف (بانتظار التعيين)' : 'Unassigned'}</option>
+                        {supervisorsList.map((s) => (
+                          <option key={s.id} value={String(s.id)}>{s.full_name}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleAssignSupervisor(project.id)}
+                        className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#101E42] dark:bg-[#2499F2] text-white cursor-pointer shrink-0"
+                      >
+                        {isRtl ? 'إسناد المشرف' : 'Assign'}
+                      </button>
+                    </div>
+                  )}
                   {manageable ? (
                     <div>
                       {isPending && (

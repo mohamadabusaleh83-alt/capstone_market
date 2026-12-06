@@ -460,7 +460,25 @@ def test_full_workflow_company_to_supervisor_to_matching(db_session, test_compan
         )
     assert exc.value.status_code == 403
 
-    # 3. المشرف يعتمد المشروع ويحدد المقاعد والمهارات الرسمية
+    # 3. الأدمن يسنِد المشروع للمشرف، ثم المشرف المعيَّن يحدد المقاعد والمهارات الرسمية
+    admin_user = models.User(
+        full_name="مدير اختبار المحلل",
+        email="admin_analyzer_wf@univ.edu",
+        password_hash="pwd123",
+        role="admin",
+        is_active=True,
+    )
+    db_session.add(admin_user)
+    db_session.commit()
+    db_session.refresh(admin_user)
+    from main import assign_project_supervisor
+    assign_project_supervisor(
+        id=project.id,
+        payload=schemas.ProjectSupervisorAssign(supervisor_id=test_supervisor_user.id),
+        db=db_session,
+        current_user=admin_user,
+    )
+
     update_project_seats(
         id=project.id,
         seats_in=schemas.ProjectSeatsUpdate(seats=3),

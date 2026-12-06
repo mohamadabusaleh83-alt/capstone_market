@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { USERS, PASSWORD, openAs, loginViaUI, settle, writeResult, shotName, watch } from './helpers.js';
+import { USERS, PASSWORD, openAs, loginViaUI, dismissOnboarding, settle, writeResult, shotName, watch } from './helpers.js';
 
 const ROUTES = {
   shared: ['/', '/projects', '/dashboard', '/notifications', '/profile', '/settings', '/about', '/reports'],
@@ -155,8 +155,10 @@ test.describe('frontend route protection', () => {
 
   test('logout clears session and blocks protected pages', async ({ page }) => {
     await loginViaUI(page, 'student');
-    await page.getByRole('button', { name: /تسجيل الخروج|Logout|Log out|Sign out/i }).first().click();
+    await dismissOnboarding(page);
+    await page.getByRole('button', { name: /تسجيل الخروج|Logout|Log out|Sign out|Sign Out/i }).first().click();
     await settle(page);
+    expect(await page.evaluate(() => localStorage.getItem('token'))).toBeNull();
     await page.goto('/dashboard');
     await settle(page);
     expect(new URL(page.url()).pathname).toBe('/login');

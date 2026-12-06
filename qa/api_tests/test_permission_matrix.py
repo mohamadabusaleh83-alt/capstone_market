@@ -29,7 +29,7 @@ LABELS = ["anon", "stu_member", "stu_other", "co_owner", "co_other", "supervisor
 
 
 def world(api, project_status="approved", member=True, report=True):
-    pid = api.make_project("company", status=project_status)
+    pid = api.make_project("company", status=project_status, assign_supervisor=True)
     ctx = {"pid": pid}
     if member:
         ctx["app"] = api.make_member("student", pid)
@@ -92,13 +92,11 @@ CASES = [
      lambda c: {"json": {"project_id": c["pid"]}}, [U, O, O, D, D, D, D]),
     ("GET /applications/", "GET", "/applications/", None, None, ALL_AUTH),
     ("GET /projects/{id}/applications", "GET", "/projects/{pid}/applications", w_applied, None,
-     [U, D, D, O, D, O, O]),
+     [U, O, O, D, D, O, O]),
     ("PUT /applications/{id}/status -> rejected", "PUT", "/applications/{app}/status", w_applied,
-     lambda c: {"json": {"status": "rejected"}}, [U, D, D, O, D, O, O]),
-    # Phase 1 step A: on a company project the supervisor may not approve an un-nominated application
-    # (expected 4xx for supervisor/admin, was "ok" before that rule existed)
+     lambda c: {"json": {"status": "rejected"}}, [U, D, D, D, D, O, O]),
     ("PUT /applications/{id}/status -> accepted", "PUT", "/applications/{app}/status", w_applied,
-     lambda c: {"json": {"status": "accepted"}}, [U, D, D, O, D, X, X]),
+     lambda c: {"json": {"status": "accepted"}}, [U, D, D, D, D, O, O]),
     ("GET /projects/{id}/messages", "GET", "/projects/{pid}/messages", lambda a: world(a, report=False), None,
      [U, O, D, O, D, O, O]),
     ("POST /projects/{id}/messages", "POST", "/projects/{pid}/messages", lambda a: world(a, report=False),
@@ -112,7 +110,12 @@ CASES = [
      lambda c: {"json": {"project_id": c["pid"], "title": f"QA-{RUN} matrix report"}}, [U, O, D, D, D, D, D]),
     ("PUT /reports/{id}/status", "PUT", "/reports/{rep}/status", world,
      lambda c: {"json": {"status": "approved", "grade": "A"}}, [U, D, D, O, D, O, O]),
-    ("GET /analytics/overview", "GET", "/analytics/overview", None, None, [O] * 7),
+    ("GET /analytics/overview", "GET", "/analytics/overview", None, None, [U, D, D, D, D, O, O]),
+    ("GET /admin/users", "GET", "/admin/users", None, None, [U, D, D, D, D, D, O]),
+    ("GET /admin/supervisors", "GET", "/admin/supervisors", None, None, [U, D, D, D, D, D, O]),
+    ("GET /admin/audit-logs", "GET", "/admin/audit-logs", None, None, [U, D, D, D, D, D, O]),
+    ("PUT /projects/{id}/supervisor", "PUT", "/projects/{pid}/supervisor", lambda a: world(a, member=False),
+     lambda c: {"json": {"supervisor_id": None}}, [U, D, D, D, D, D, O]),
 ]
 
 

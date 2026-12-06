@@ -7,14 +7,14 @@ import {
   Building2,
   Search,
   CheckCircle2,
+  Ban,
   ChevronRight,
-  Plus,
   RefreshCw
 } from 'lucide-react';
 
 export default function ManageCompaniesPage() {
   const { t } = useTranslation();
-  const { isRtl, showToast } = useApp();
+  const { isRtl, rawProjects = [] } = useApp();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [companiesList, setCompaniesList] = useState([]);
@@ -27,18 +27,22 @@ export default function ManageCompaniesPage() {
       .then((data) => {
         if (isMounted && Array.isArray(data)) {
           setCompaniesList(
-            data.map((c) => ({
-              id: c.id,
-              name: c.full_name,
-              industry: c.bio || (isRtl ? 'حلول برمجية وتكنولوجيا' : 'Software & Tech Solutions'),
-              contactPerson: c.full_name,
-              email: c.email,
-              phone: '+970 599 000 000',
-              opportunitiesCount: 1,
-              sponsoredProjectsCount: 1,
-              status: 'accredited',
-              accreditationDate: c.created_at ? new Date(c.created_at).toISOString().split('T')[0] : '—'
-            }))
+            data.map((c) => {
+              const companyProjects = (rawProjects || []).filter((p) => p.created_by === c.id);
+              const approvedCount = companyProjects.filter((p) => p.status === 'approved').length;
+              return {
+                id: c.id,
+                name: c.full_name,
+                industry: c.industry || c.bio || (isRtl ? 'غير محدد' : 'Not specified'),
+                contactPerson: c.full_name,
+                email: c.email,
+                phone: c.phone || '—',
+                opportunitiesCount: companyProjects.length,
+                sponsoredProjectsCount: approvedCount,
+                status: c.is_active === false ? 'disabled' : 'accredited',
+                accreditationDate: c.created_at ? new Date(c.created_at).toISOString().split('T')[0] : '—',
+              };
+            })
           );
         }
       })
@@ -49,13 +53,15 @@ export default function ManageCompaniesPage() {
     return () => {
       isMounted = false;
     };
-  }, [isRtl]);
+  }, [isRtl, rawProjects]);
 
   const filtered = companiesList.filter(
     (c) =>
       c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
       c.industry.toLowerCase().includes(searchTerm.toLowerCase())
   );
+  const activeCompaniesCount = companiesList.filter((c) => c.status !== 'disabled').length;
+  const disabledCompaniesCount = companiesList.filter((c) => c.status === 'disabled').length;
 
   return (
     <div className="space-y-6 animate-in fade-in duration-200">
@@ -73,7 +79,7 @@ export default function ManageCompaniesPage() {
           </div>
           <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white flex items-center gap-2.5">
             <Building2 className="w-6 h-6 text-[#2499F2]" />
-            <span>{isRtl ? 'سجل الشركات والشركاء الصناعيين المعتمدين' : 'Accredited Industry Partners Registry'}</span>
+            <span>{isRtl ? 'سجل الشركات والشركاء الصناعيين' : 'Industry Partners Registry'}</span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {isRtl
@@ -82,20 +88,16 @@ export default function ManageCompaniesPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            showToast(isRtl ? 'سيتم فتح نموذج اعتماد شركة جديدة' : 'Opening company accreditation form', 'info')
-          }
+        <Link
+          to="/manage/projects"
           className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#2499F2] to-[#28C8C0] text-[#101E42] font-black text-xs shadow-md shadow-[#2499F2]/20 transition cursor-pointer active:scale-95 shrink-0"
         >
-          <Plus className="w-4 h-4 text-[#101E42]" />
-          <span>{isRtl ? 'اعتماد شركة جديدة' : 'Accredit New Company'}</span>
-        </button>
+          <span>{isRtl ? 'استعراض المشاريع' : 'Browse Projects'}</span>
+        </Link>
       </div>
 
       {/* البحث السريع */}
-      <div className="bg-white dark:bg-[#101E42] border border-slate-200 dark:border-[#2499F2]/20 rounded-2xl p-3 shadow-sm flex items-center justify-between">
+      <div className="bg-white dark:bg-[#101E42] border border-slate-200 dark:border-[#2499F2]/20 rounded-2xl p-3 shadow-sm flex flex-col sm:flex-row gap-3 items-start sm:items-center justify-between">
         <div className="relative w-full sm:w-80">
           <input
             type="text"
@@ -107,8 +109,20 @@ export default function ManageCompaniesPage() {
           <Search className="w-4 h-4 text-slate-400 absolute start-3 top-2.5 pointer-events-none" />
         </div>
 
-        <div className="text-xs text-slate-400 font-mono">
-          {companiesList.length} {isRtl ? 'شركات معتمدة' : 'Accredited Partners'}
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
+          <span>{companiesList.length} {isRtl ? 'إجمالي الشركات' : 'Total Partners'}</span>
+          <span>·</span>
+          <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+            {activeCompaniesCount} {isRtl ? 'معتمد' : 'Accredited'}
+          </span>
+          {disabledCompaniesCount > 0 && (
+            <>
+              <span>·</span>
+              <span className="text-rose-600 dark:text-rose-400 font-bold">
+                {disabledCompaniesCount} {t('admin_users.disabled')}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -123,7 +137,7 @@ export default function ManageCompaniesPage() {
                 <th className="py-3.5 px-4 text-start">{isRtl ? 'مسؤول التواصل' : 'Contact Liaison'}</th>
                 <th className="py-3.5 px-4 text-center">{isRtl ? 'الفرص' : 'Offers'}</th>
                 <th className="py-3.5 px-4 text-center">{isRtl ? 'المشاريع المرعية' : 'Sponsored Projects'}</th>
-                <th className="py-3.5 px-4 text-center">{isRtl ? 'حالة الاعتماد' : 'Status'}</th>
+                <th className="py-3.5 px-4 text-center">{t('admin_users.status')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-white/5">
@@ -166,10 +180,17 @@ export default function ManageCompaniesPage() {
                       {company.sponsoredProjectsCount}
                     </td>
                     <td className="py-3.5 px-4 text-center">
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>{isRtl ? 'معتمد أكاديمياً' : 'Accredited'}</span>
-                      </span>
+                      {company.status === 'disabled' ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25">
+                          <Ban className="w-3 h-3" />
+                          <span>{t('admin_users.disabled')}</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{isRtl ? 'معتمد أكاديمياً' : 'Accredited'}</span>
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))

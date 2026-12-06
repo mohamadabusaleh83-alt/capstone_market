@@ -77,12 +77,7 @@ export default function DeleteProjectModal({
         {/* نص التحذير الصارم */}
         <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-          <p>
-            {t(
-              'delete_project.modal_message',
-              'هل أنت متأكد من رغبتك في حذف هذا المشروع نهائياً؟ هذا الإجراء لا يمكن التراجع عنه وسيؤدي لحذف جميع الطلبات والمحادثات والتقارير والسجلات المرتبطة به.'
-            )}
-          </p>
+          <p>{t('delete_project.modal_message')}</p>
         </div>
 
         {/* أزرار الإجراءات */}

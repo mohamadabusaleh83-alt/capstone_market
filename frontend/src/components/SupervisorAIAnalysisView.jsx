@@ -16,10 +16,10 @@ import {
 } from 'lucide-react';
 
 const COMPLEXITY_CONFIG = {
-  simple:   { label_ar: 'بسيط',   label_en: 'Simple',   color: 'emerald' },
-  medium:   { label_ar: 'متوسط',  label_en: 'Medium',   color: 'blue'    },
-  complex:  { label_ar: 'معقد',   label_en: 'Complex',  color: 'amber'   },
-  advanced: { label_ar: 'متقدم',  label_en: 'Advanced', color: 'rose'    },
+  simple:   { labelKey: 'ai_analyzer.complexity_simple',   color: 'emerald' },
+  medium:   { labelKey: 'ai_analyzer.complexity_medium',   color: 'blue'    },
+  complex:  { labelKey: 'ai_analyzer.complexity_complex',  color: 'amber'   },
+  advanced: { labelKey: 'ai_analyzer.complexity_advanced', color: 'rose'    },
 };
 
 function SuggestedSkillsEditor({ suggested, onApply, isRtl }) {
@@ -252,7 +252,7 @@ export default function SupervisorAIAnalysisView({ project, onUpdateSkills, isRt
         </div>
         <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${colorMap[cfg.color]}`}>
           <Zap className="w-3 h-3" />
-          {isRtl ? cfg.label_ar : cfg.label_en}
+          {t(cfg.labelKey)}
         </div>
         <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed ps-1">
           {isRtl ? analysis.complexity_explanation_ar : analysis.complexity_explanation_en}

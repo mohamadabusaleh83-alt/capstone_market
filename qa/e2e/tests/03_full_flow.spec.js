@@ -35,21 +35,52 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     await openAs(page, request, 'company', '/dashboard', { lang: 'en' });
     await page.getByRole('button', { name: /Post Opportunity|Post .*Project|Propose/i }).first().click();
     const form = page.locator('form').filter({ has: page.locator('textarea') }).first();
-    await form.locator('input').first().fill(TITLE);
-    await form.locator('textarea').fill('End-to-end QA project: warehouse inventory with barcode scanning.');
-    await form.locator('input').nth(1).fill('python<spl, React');
-    const num = form.locator('input[type="number"]');
-    if (await num.count()) await num.fill('2');
+    await form.locator('input[type="text"]').first().fill(TITLE);
+    const catSelect = form.locator('select').first();
+    if (await catSelect.count()) {
+      await catSelect.selectOption({ index: 2 });
+    }
+    const textareas = form.locator('textarea');
+    await textareas.nth(0).fill('End-to-end QA project: warehouse inventory tracking.');
+    if ((await textareas.count()) > 1) {
+      await textareas.nth(1).fill('End-to-end QA challenge: warehouse inventory with barcode scanning, SQL database analytics, and React dashboard.');
+    }
     await form.locator('button[type="submit"]').click();
     await settle(page, 1200);
     const p = (await api(request, 'admin', 'GET', '/projects/')).body.find((x) => x.title === TITLE);
     if (!p) throw new Error('project not found via API after submit');
     ctx.pid = p.id;
+    ctx.category = p.category;
     await page.screenshot({ path: shotName('flow', '1_company_posted') });
-    return `id=${p.id} status=${p.status} skills="${p.required_skills}" max=${p.max_members}`;
+    return `id=${p.id} status=${p.status} category="${p.category}" max=${p.max_members}`;
   });
 
-  await step('2 supervisor approves it (/supervisor -> Project Proposals)', async () => {
+  await step('2 admin assigns supervisor in UI -> supervisor2 isolated -> assigned supervisor approves', async () => {
+    // Verify unassigned supervisor cannot manage the pending project
+    const unSupRes = await api(request, 'supervisor', 'PUT', `/projects/${ctx.pid}/status`, { status: 'approved' });
+    if (unSupRes.status !== 403) throw new Error(`unassigned supervisor got ${unSupRes.status} instead of 403`);
+
+    // Admin assigns QA Supervisor from /supervisor UI
+    await openAs(page, request, 'admin', '/supervisor', { lang: 'en' });
+    await page.getByRole('button', { name: /Project Proposals/ }).click().catch(() => {});
+    await settle(page, 500);
+    const adminCard = card(TITLE, /Assign/);
+    await adminCard.locator('select').first().selectOption({ label: 'QA Supervisor' });
+    await adminCard.getByRole('button', { name: /^Assign$/ }).click();
+    await settle(page, 1000);
+    const assignedProj = (await api(request, 'admin', 'GET', `/projects/${ctx.pid}`)).body;
+    if (!assignedProj.supervisor_id) throw new Error('supervisor_id stayed null after admin UI Assign');
+
+    // Supervisor 2 cannot manage or approve Supervisor 1's assigned project
+    await openAs(page, request, 'supervisor2', '/supervisor', { lang: 'en' });
+    await page.getByRole('button', { name: /Project Proposals/ }).click().catch(() => {});
+    await settle(page, 400);
+    const sup2ApproveCount = await page.getByText(TITLE).locator('xpath=ancestor::*[.//button[contains(normalize-space(.), "Approve Project")]]').count().catch(() => 0);
+    if (sup2ApproveCount > 0) throw new Error('supervisor2 saw Approve Project button for supervisor1 project');
+    const crossSupRes = await api(request, 'supervisor2', 'PUT', `/projects/${ctx.pid}/status`, { status: 'approved' });
+    if (crossSupRes.status !== 403) throw new Error(`supervisor2 got ${crossSupRes.status} instead of 403`);
+
+    // Assigned Supervisor approves the project in UI
     await openAs(page, request, 'supervisor', '/supervisor', { lang: 'en' });
     await page.getByRole('button', { name: /Project Proposals/ }).click().catch(() => {});
     await settle(page, 500);
@@ -58,7 +89,7 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     const p = (await api(request, 'admin', 'GET', `/projects/${ctx.pid}`)).body;
     await page.screenshot({ path: shotName('flow', '2_supervisor_approved') });
     if (p.status !== 'approved') throw new Error(`status is ${p.status}`);
-    return 'approved';
+    return `assigned=${p.supervisor_name} status=approved`;
   });
 
   await step('3a student finds it by keyword search', async () => {
@@ -74,7 +105,7 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     await expect(page.getByText(TITLE).first()).toBeVisible();
   });
 
-  await step('3c category filter keeps a project that has no category', async () => {
+  await step('3c category filter matches selected project category accurately', async () => {
     await page.locator('input[type="text"], input[type="search"]').first().fill(RUN);
     const select = page.locator('select').first();
     if (!(await select.count())) return 'no category <select> on page';
@@ -87,8 +118,10 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
       if (await page.getByText(TITLE).count()) hits.push(options[i]);
     }
     await select.selectOption({ index: 0 });
-    if (hits.length) throw new Error(`project with NO category is listed under "${hits.join(', ')}" (fake category from index)`);
-    return `shown=${shown}`;
+    if (ctx.category && hits.length !== 1) {
+      throw new Error(`expected project category "${ctx.category}" to match exactly 1 filter, got ${JSON.stringify(hits)}`);
+    }
+    return `shown=${shown} matched=${JSON.stringify(hits)}`;
   });
 
   await step('3d student applies (Apply -> modal -> submit)', async () => {
@@ -107,27 +140,24 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     return `app=${ctx.app} status=${apps[0].status}`;
   });
 
-  await step('4 company accepts (project card -> View Applications -> Accept)', async () => {
+  await step('4 company excluded from student application management (privacy preserved)', async () => {
     await openAs(page, request, 'company', '/projects', { lang: 'en' });
     await page.locator('input[type="text"], input[type="search"]').first().fill(`Inventory ${RUN}`);
     await settle(page, 300);
-    await card(TITLE, /View Applications|Applications/i).getByRole('button', { name: /Applications/i }).first().click();
-    await settle(page, 600);
-    const modalText = await page.locator('.fixed').last().innerText();
-    ctx.modalShowsOtherProjects = (modalText.match(/QA-[0-9a-f]{6} project/g) || []).length;
-    await page.screenshot({ path: shotName('flow', '4_company_applications_modal') });
-    const row = page.locator('.fixed').last().getByText(TITLE).first()
-      .locator('xpath=ancestor::*[.//button[normalize-space(.)="Accept" or @title="Accept"]][1]');
-    await row.getByRole('button', { name: /^Accept$/ }).first().click();
-    await settle(page, 1200);
-    const a = (await api(request, 'student', 'GET', '/applications/')).body.find((x) => x.id === ctx.app);
-    if (a.status !== 'company_accepted') throw new Error(`status ${a.status}`);
-    return `company_accepted; modal also listed ${ctx.modalShowsOtherProjects} other QA projects' applications`;
+    const viewAppsBtns = await card(TITLE, /Apply|Chat|Details/i).getByRole('button', { name: /View Applications/i }).count().catch(() => 0);
+    if (viewAppsBtns > 0) throw new Error('company still has View Applications UI button');
+    const compApps = (await api(request, 'company', 'GET', '/applications/')).body;
+    if (Array.isArray(compApps) && compApps.length > 0) throw new Error('company received applications from API');
+    return 'company isolated from student applications';
   });
 
-  await step('5 supervisor academic sign-off (/supervisor -> Company Nominations)', async () => {
+  await step('5 assigned supervisor reviews and approves student application (/supervisor -> Student Applications)', async () => {
+    // Check supervisor2 cannot manage this application via API
+    const crossApp = await api(request, 'supervisor2', 'PUT', `/applications/${ctx.app}/status`, { status: 'academically_approved' });
+    if (crossApp.status !== 403) throw new Error(`supervisor2 got ${crossApp.status} on application decision`);
+
     await openAs(page, request, 'supervisor', '/supervisor', { lang: 'en' });
-    await page.getByRole('button', { name: /Company Nominations/ }).click().catch(() => {});
+    await page.getByRole('button', { name: /Student Applications/ }).click().catch(() => {});
     await settle(page, 500);
     await card(TITLE, /Academic Sign-Off/).getByRole('button', { name: /Academic Sign-Off/ }).click();
     await settle(page, 1200);
@@ -208,10 +238,15 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     return `report ${ctx.rep} via ${landed}`;
   });
 
-  await step('9 supervisor reviews a report from the UI', async () => {
+  await step('9 assigned supervisor reviews report & unrelated supervisor2 isolated', async () => {
     if (!ctx.rep) {
       const rep = await api(request, 'student', 'POST', '/reports/', { project_id: ctx.pid, title: `QA E2E report ${RUN}` });
       ctx.rep = rep.body?.id;
+    }
+    // Supervisor 2 cannot see or review Supervisor 1's report
+    await openAs(page, request, 'supervisor2', '/supervisor/reports', { lang: 'en' });
+    if (await page.getByText(`QA E2E report ${RUN}`).count()) {
+      throw new Error('supervisor2 saw report belonging to supervisor1 project');
     }
     await openAs(page, request, 'supervisor', '/supervisor/reports', { lang: 'en' });
     await expect(page.getByText(`QA E2E report ${RUN}`)).toBeVisible();
@@ -226,7 +261,7 @@ test('full marketplace flow through the UI', async ({ page, request }) => {
     await page.screenshot({ path: shotName('flow', '9_supervisor_reports') });
     const r = (await api(request, 'student', 'GET', '/reports/')).body.find((x) => x.id === ctx.rep);
     if (r?.status !== 'approved' || r?.grade !== 'A') throw new Error(`report status ${r?.status} grade ${r?.grade}`);
-    return 'approved with grade A';
+    return 'approved with grade A; supervisor2 isolated';
   });
 
   await step('10 data persists after full reload (company dashboard)', async () => {

@@ -65,6 +65,14 @@ def setup_test_project_with_members():
     assert p_resp.status_code == 201
     proj_id = p_resp.json()["id"]
 
+    # 1.5 Admin assigns supervisor
+    assign_resp = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": supervisor["id"]},
+        headers={"Authorization": f"Bearer {admin['token']}"}
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
+
     # 2. Supervisor approves project
     a_resp = client.put(f"/projects/{proj_id}/status", json={
         "status": "approved",

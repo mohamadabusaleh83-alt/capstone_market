@@ -17,25 +17,26 @@ import {
 
 // مؤشر مستوى التعقيد
 const COMPLEXITY_CONFIG = {
-  simple: { label_ar: 'بسيط', label_en: 'Simple', color: 'emerald', dots: 1 },
-  medium: { label_ar: 'متوسط', label_en: 'Medium', color: 'blue', dots: 2 },
-  complex: { label_ar: 'معقد', label_en: 'Complex', color: 'amber', dots: 3 },
-  advanced: { label_ar: 'متقدم', label_en: 'Advanced', color: 'rose', dots: 4 },
+  simple: { labelKey: 'ai_analyzer.complexity_simple', color: 'emerald', dots: 1 },
+  medium: { labelKey: 'ai_analyzer.complexity_medium', color: 'blue', dots: 2 },
+  complex: { labelKey: 'ai_analyzer.complexity_complex', color: 'amber', dots: 3 },
+  advanced: { labelKey: 'ai_analyzer.complexity_advanced', color: 'rose', dots: 4 },
 };
 
 function ProviderBadge({ isFallback, confidence }) {
+  const { t } = useTranslation();
   if (isFallback) {
     return (
       <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
         <AlertTriangle className="w-3 h-3" />
-        <span>⚠️ تحليل محلي — الخدمة الذكية غير متاحة</span>
+        <span>{t('ai_analyzer.provider_badge_fallback')}</span>
       </div>
     );
   }
   return (
     <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#2499F2]/10 dark:bg-[#2499F2]/15 text-[#1875bb] dark:text-[#77DCC1] border border-[#2499F2]/25">
       <Sparkles className="w-3 h-3" />
-      <span>Gemini AI · {Math.round((confidence || 0) * 100)}% ثقة</span>
+      <span>{t('ai_analyzer.provider_badge_ai')} · {Math.round((confidence || 0) * 100)}% {t('ai_analyzer.confidence_label')}</span>
     </div>
   );
 }
@@ -50,6 +51,7 @@ function DisclaimerBanner({ textAr, textEn, isRtl }) {
 }
 
 function SkillTagsEditable({ skills, onRemove }) {
+  const { t } = useTranslation();
   return (
     <div className="flex flex-wrap gap-2">
       {skills.map((skill) => (
@@ -70,7 +72,7 @@ function SkillTagsEditable({ skills, onRemove }) {
       ))}
       {skills.length === 0 && (
         <span className="text-xs text-slate-400 italic">
-          لا توجد مهارات مقترحة
+          {t('ai_analyzer.no_suggested_skills')}
         </span>
       )}
     </div>
@@ -78,6 +80,7 @@ function SkillTagsEditable({ skills, onRemove }) {
 }
 
 function ComplexityBadge({ level, explanationAr, explanationEn, isRtl }) {
+  const { t } = useTranslation();
   const cfg = COMPLEXITY_CONFIG[level] || COMPLEXITY_CONFIG.medium;
   const colorMap = {
     emerald: 'bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/30',
@@ -89,7 +92,7 @@ function ComplexityBadge({ level, explanationAr, explanationEn, isRtl }) {
     <div className="space-y-1.5">
       <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${colorMap[cfg.color]}`}>
         <Zap className="w-3 h-3" />
-        <span>{isRtl ? cfg.label_ar : cfg.label_en}</span>
+        <span>{t(cfg.labelKey)}</span>
         <span className="ms-1 opacity-60">{Array(cfg.dots).fill('●').join(' ')}</span>
       </div>
       {(explanationAr || explanationEn) && (

@@ -60,6 +60,36 @@ def get_supervisor_headers():
     return {"Authorization": f"Bearer {token}"}
 
 
+def assign_official_supervisor(project_id: int):
+    """إسناد المشرف الرسمي للمشروع عبر حساب أدمن صالح"""
+    db = SessionLocal()
+    try:
+        sup = db.query(models.User).filter(models.User.email == "omarie@qou.edu").first()
+        adm = db.query(models.User).filter(models.User.email == "admin_roles_e2e@qou.edu").first()
+        if not adm:
+            adm = models.User(
+                full_name="مدير الأدوار للاختبار",
+                email="admin_roles_e2e@qou.edu",
+                password_hash=utils.hash_password("Admin@2026!"),
+                role="admin",
+                is_active=True,
+            )
+            db.add(adm)
+            db.commit()
+            db.refresh(adm)
+        adm_token = utils.create_access_token({"sub": str(adm.id), "user_id": adm.id, "email": adm.email, "role": "admin", "tv": adm.token_version or 0})
+        sup_id = sup.id
+    finally:
+        db.close()
+
+    res = client.put(
+        f"/projects/{project_id}/supervisor",
+        json={"supervisor_id": sup_id},
+        headers={"Authorization": f"Bearer {adm_token}"},
+    )
+    assert res.status_code == 200, res.text
+
+
 def test_role_student_full_lifecycle():
     """
     اختبار دور الطالب (Student):
@@ -167,7 +197,8 @@ def test_role_student_full_lifecycle():
     )
     assert premature_app.status_code == 400
 
-    # يعتمد المشرف المشروع
+    # الأدمن يسند المشروع للمشرف الرسمي ثم يعتمده المشرف
+    assign_official_supervisor(target_proj_id)
     sup_appr = client.put(
         f"/projects/{target_proj_id}/status",
         json={"status": "approved", "seats": 3},
@@ -315,7 +346,8 @@ def test_role_company_full_lifecycle():
     )
     assert self_approve.status_code == 403
 
-    # 5. اعتماد المشروع من قبل المشرف الأكاديمي
+    # 5. الأدمن يسند المشروع للمشرف ثم يعتمده المشرف الأكاديمي
+    assign_official_supervisor(new_proj_id)
     sup_appr = client.put(
         f"/projects/{new_proj_id}/status",
         json={"status": "approved", "seats": 3},
@@ -427,7 +459,8 @@ def test_role_supervisor_full_lifecycle():
     assert create_proj.status_code in [200, 201]
     target_id = create_proj.json()["id"]
 
-    # اعتماد المشروع وحجز المقاعد
+    # الأدمن يسند المشروع للمشرف ثم يعتمده المشرف ويحجز المقاعد
+    assign_official_supervisor(target_id)
     approve_res = client.put(
         f"/projects/{target_id}/status",
         json={"status": "approved", "seats": 4, "feedback": "معتمد أكاديمياً للمباشرة"},

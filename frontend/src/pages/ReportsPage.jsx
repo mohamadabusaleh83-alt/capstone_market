@@ -187,10 +187,14 @@ export default function ReportsPage() {
   const { t } = useTranslation();
   const { currentUser } = useAuth();
   const { reportsTimeline, myProject, setActiveChatProject, openSignedFile } = useApp();
+  const [statusFilter, setStatusFilter] = useState('all');
 
   const isStudent = currentUser?.role === 'student';
   // مشروع الطالب المعتمد (عضو معتمد أكاديمياً) من /projects/my
   const studentProject = isStudent && myProject?.status === 'approved' ? myProject : null;
+  const filteredReports = statusFilter === 'all'
+    ? reportsTimeline
+    : reportsTimeline.filter((rep) => (rep.status || 'pending') === statusFilter);
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
@@ -227,19 +231,43 @@ export default function ReportsPage() {
       ))}
 
       <div className="space-y-4">
-        <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
-          <Calendar className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
-          {t('reports.timeline_title')}
-        </h3>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
+            <Calendar className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+            {t('reports.timeline_title')} ({filteredReports.length})
+          </h3>
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { id: 'all', label: t('common.all') },
+              { id: 'pending', label: t('reports.status_pending') },
+              { id: 'approved', label: t('reports.status_approved') },
+              { id: 'needs_changes', label: t('reports.status_needs_changes') },
+              { id: 'rejected', label: t('reports.status_rejected') },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  statusFilter === tab.id
+                    ? 'bg-[#2499F2] text-white'
+                    : 'bg-white dark:bg-[#101E42] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/10'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
-        {reportsTimeline.length === 0 ? (
+        {filteredReports.length === 0 ? (
           <div className="text-center py-12 bg-white dark:bg-[#101E42] border border-slate-200 dark:border-[#2499F2]/20 rounded-2xl p-6 space-y-2">
             <Clock className="w-10 h-10 text-slate-400 mx-auto" />
             <h4 className="text-sm font-bold text-slate-800 dark:text-slate-200">{t('reports.no_reports')}</h4>
             <p className="text-xs text-slate-500">{t('reports.no_reports_desc')}</p>
           </div>
         ) : (
-          reportsTimeline.map((rep) => {
+          filteredReports.map((rep) => {
             const status = STATUS_STYLES[rep.status] ? rep.status : 'pending';
             const StatusIcon = STATUS_ICONS[status];
             return (
@@ -270,8 +298,8 @@ export default function ReportsPage() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-slate-950/60 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800/80">
                   <div className="space-y-1.5 min-w-0">
                     <span className="text-slate-500 dark:text-slate-400 block">{t('reports.doc_link')}</span>
-                    {rep.submissionLink && (
-                      <a href={rep.submissionLink} target="_blank" rel="noreferrer noopener" className="text-cyan-600 dark:text-cyan-400 flex items-center gap-1 font-mono truncate" dir="ltr">
+                    {rep.submissionLink && /^https?:\/\//i.test(rep.submissionLink.trim()) && (
+                      <a href={rep.submissionLink.trim()} target="_blank" rel="noreferrer noopener" className="text-cyan-600 dark:text-cyan-400 flex items-center gap-1 font-mono truncate" dir="ltr">
                         <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">{rep.submissionLink}</span>
                       </a>

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../context/AuthContext';
@@ -24,12 +24,18 @@ import {
   Send,
   Check,
   Eye,
-  Bookmark
+  Bookmark,
+  UserCog,
+  Building2,
+  Activity,
+  FolderKanban,
+  AlertTriangle,
+  BarChart3
 } from 'lucide-react';
 
 export default function DashboardPage() {
   const { t } = useTranslation();
-  const { currentUser } = useAuth();
+  const { currentUser, apiFetch } = useAuth();
   const appContext = useApp() || {};
   const {
     rawProjects = [],
@@ -52,13 +58,45 @@ export default function DashboardPage() {
     isRtl
   } = appContext;
 
+  const [adminStats, setAdminStats] = useState(null);
+  const [adminStatsLoading, setAdminStatsLoading] = useState(false);
+  const [adminStatsError, setAdminStatsError] = useState('');
+  const isAdminUser = currentUser?.role === 'admin';
+
+  const loadAdminAnalytics = useCallback(async () => {
+    if (!isAdminUser || !apiFetch) return;
+    setAdminStatsLoading(true);
+    setAdminStatsError('');
+    try {
+      const res = await apiFetch('/analytics/overview');
+      if (!res.ok) throw new Error(t('admin_dashboard.load_failed'));
+      const data = await res.json();
+      setAdminStats(data);
+    } catch (err) {
+      setAdminStatsError(err.message || t('admin_dashboard.load_failed'));
+    } finally {
+      setAdminStatsLoading(false);
+    }
+  }, [isAdminUser, apiFetch, t]);
+
+  useEffect(() => {
+    if (isAdminUser) {
+      loadAdminAnalytics();
+    }
+  }, [isAdminUser, loadAdminAnalytics]);
+
+  const unassignedProjects = useMemo(
+    () => (rawProjects || []).filter((p) => !p.supervisor_id),
+    [rawProjects]
+  );
+
   // تعريف مصفوفة المفضلة بشكل آمن وقاطع يمنع حدوث ReferenceError أو استدعاء على undefined
   const favorites = useMemo(() => {
     if (Array.isArray(appFavorites)) return appFavorites;
     if (Array.isArray(appSavedProjects)) return appSavedProjects;
     if (Array.isArray(currentUser?.saved_projects)) return currentUser.saved_projects;
     return [];
-  }, [appFavorites, appSavedProjects, currentUser?.saved_projects]);
+  }, [appFavorites, appSavedProjects, currentUser]);
 
   // 1. المشاريع التي تخص الشركة الحالية (تصفية صارمة لمعرف المستخدم المسجل فقط)
   const myCompanyProjects = useMemo(() => {
@@ -305,28 +343,51 @@ export default function DashboardPage() {
             {/* رسالة الترحيب المباشرة والنظيفة وفق المتطلبات */}
             <h1 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight flex items-center gap-2.5">
               {currentUser.role === 'company' && <Store className="w-6 h-6 text-[#2499F2] dark:text-[#28C8C0]" />}
+              {currentUser.role === 'admin' && <UserCog className="w-6 h-6 text-[#2499F2] dark:text-[#28C8C0]" />}
               {currentUser.role === 'supervisor' && <ShieldCheck className="w-6 h-6 text-amber-500 dark:text-amber-400" />}
               {currentUser.role === 'student' && <Briefcase className="w-6 h-6 text-[#28C8C0] dark:text-[#77DCC1]" />}
               
               <span>
-                {currentUser.role === 'supervisor'
-                  ? (isRtl ? `مرحباً بك، ${currentUser.name || ''} 👋` : `Welcome back, ${currentUser.name || 'Dr. Osama Amin Marie'} 👋`)
-                  : currentUser.role === 'company'
-                    ? (isRtl ? `أهلاً، ${currentUser.name || 'شريكنا العزيز'} 👋` : `Welcome, ${currentUser.name || 'Partner'} 👋`)
-                    : (isRtl ? `مرحباً بك، ${currentUser.name || 'mohamad'} 👋` : `Welcome back, ${currentUser.name || 'mohamad'} 👋`)}
+                {currentUser.role === 'admin'
+                  ? t('admin_dashboard.welcome', { name: currentUser.name || '' })
+                  : currentUser.role === 'supervisor'
+                    ? (isRtl ? `مرحباً بك، ${currentUser.name || ''} 👋` : `Welcome back, ${currentUser.name || 'Dr. Osama Amin Marie'} 👋`)
+                    : currentUser.role === 'company'
+                      ? (isRtl ? `أهلاً، ${currentUser.name || 'شريكنا العزيز'} 👋` : `Welcome, ${currentUser.name || 'Partner'} 👋`)
+                      : (isRtl ? `مرحباً بك، ${currentUser.name || 'mohamad'} 👋` : `Welcome back, ${currentUser.name || 'mohamad'} 👋`)}
               </span>
             </h1>
 
             <p className="text-xs text-slate-700 dark:text-slate-300 mt-1.5 max-w-2xl leading-relaxed">
-              {currentUser.role === 'supervisor'
-                ? (isRtl ? 'لوحة الإشراف الأكاديمي الشاملة لمراجعة واعتماد المشاريع، تقييم التقارير الأسبوعية، ومتابعة شُعب التخرج.' : 'Comprehensive academic supervision dashboard for project review, weekly report evaluations, and graduation sections.')
-                : currentUser.role === 'company'
-                  ? (isRtl ? 'اكتشف المشاريع المناسبة لشركتك، وانشر فرص التعاون، وابدأ شراكتك مع المواهب الجامعية.' : 'Discover projects suited for your company, post collaboration opportunities, and partner with university talents.')
-                  : (isRtl ? 'لوحتك الأكاديمية لمتابعة مشروع التخرج، مواعيد تسليم التقارير، وطلبات التعاون مع الشركات.' : 'Your academic dashboard to monitor your graduation project, report submissions, and company collaboration.')}
+              {currentUser.role === 'admin'
+                ? t('admin_dashboard.subtitle')
+                : currentUser.role === 'supervisor'
+                  ? (isRtl ? 'لوحة الإشراف الأكاديمي الشاملة لمراجعة واعتماد المشاريع، تقييم التقارير الأسبوعية، ومتابعة شُعب التخرج.' : 'Comprehensive academic supervision dashboard for project review, weekly report evaluations, and graduation sections.')
+                  : currentUser.role === 'company'
+                    ? (isRtl ? 'اكتشف المشاريع المناسبة لشركتك، وانشر فرص التعاون، وابدأ شراكتك مع المواهب الجامعية.' : 'Discover projects suited for your company, post collaboration opportunities, and partner with university talents.')
+                    : (isRtl ? 'لوحتك الأكاديمية لمتابعة مشروع التخرج، مواعيد تسليم التقارير، وطلبات التعاون مع الشركات.' : 'Your academic dashboard to monitor your graduation project, report submissions, and company collaboration.')}
             </p>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+            {currentUser.role === 'admin' && (
+              <>
+                <Link
+                  to="/admin/supervisors"
+                  className="bg-gradient-to-r from-[#2499F2] to-[#28C8C0] hover:opacity-95 text-[#101E42] px-4 py-2.5 rounded-xl text-xs font-black transition-all duration-200 shadow-md shadow-[#2499F2]/25 flex items-center gap-2 cursor-pointer active:scale-95"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{t('admin_dashboard.manage_supervisors')}</span>
+                </Link>
+                <Link
+                  to="/admin/users"
+                  className="bg-white hover:bg-slate-50 dark:bg-[#152550] dark:hover:bg-[#182b5c] border border-slate-300/80 dark:border-[#2499F2]/30 text-slate-800 dark:text-slate-200 px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center gap-2 cursor-pointer shadow-sm active:scale-95"
+                >
+                  <UserCog className="w-4 h-4 text-[#2499F2]" />
+                  <span>{t('admin_dashboard.manage_users')}</span>
+                </Link>
+              </>
+            )}
             {currentUser.role === 'company' && (
               <>
                 <button
@@ -370,12 +431,15 @@ export default function DashboardPage() {
 
             <button
               type="button"
-              onClick={fetchProjects}
+              onClick={() => {
+                fetchProjects();
+                if (currentUser.role === 'admin') loadAdminAnalytics();
+              }}
               className="bg-white hover:bg-slate-50 dark:bg-[#152550] dark:hover:bg-[#182b5c] border border-slate-300/80 dark:border-[#2499F2]/30 text-slate-800 dark:text-slate-200 px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center gap-2 cursor-pointer shadow-sm active:scale-95"
-              title={t('company.refresh_list')}
+              title={currentUser.role === 'admin' ? t('admin_dashboard.refresh') : t('company.refresh_list')}
             >
-              <RefreshCw className="w-3.5 h-3.5 text-[#2499F2] dark:text-[#28C8C0]" />
-              <span className="hidden sm:inline">{t('company.refresh_list')}</span>
+              <RefreshCw className={`w-3.5 h-3.5 text-[#2499F2] dark:text-[#28C8C0] ${adminStatsLoading ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">{currentUser.role === 'admin' ? t('admin_dashboard.refresh') : t('company.refresh_list')}</span>
             </button>
           </div>
         </div>
@@ -383,6 +447,306 @@ export default function DashboardPage() {
 
       {/* 2. البطاقات الإحصائية الأربع المخصصة بدقة لكل دور (Role-Based 4 Stat Cards) */}
       
+      {/* أ-0) لوحة المؤشرات والرسوم البيانية التنفيذية للأدمن (admin) */}
+      {currentUser.role === 'admin' && (
+        <div className="space-y-6">
+          {adminStatsError && (
+            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+              <span>{adminStatsError}</span>
+              <button type="button" onClick={loadAdminAnalytics} className="font-bold underline cursor-pointer">
+                {t('admin_dashboard.refresh')}
+              </button>
+            </div>
+          )}
+
+          {/* KPI Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_total_projects')}</span>
+                <div className="w-9 h-9 rounded-xl bg-[#2499F2]/10 text-[#2499F2] flex items-center justify-center">
+                  <FolderKanban className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="text-3xl font-black text-slate-900 dark:text-white font-mono">
+                {adminStats ? adminStats.total_projects : totalProjects}
+              </p>
+              <div className="flex flex-wrap gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <span className="text-emerald-600 dark:text-emerald-400">{t('admin_dashboard.status_approved')}: {adminStats ? adminStats.approved_projects : approvedProjects}</span>
+                <span>·</span>
+                <span className="text-amber-600 dark:text-amber-400">{t('admin_dashboard.status_pending')}: {adminStats ? adminStats.pending_projects : pendingProjects}</span>
+                <span>·</span>
+                <span className="text-rose-600 dark:text-rose-400">{t('admin_dashboard.status_rejected')}: {adminStats?.rejected_projects ?? 0}</span>
+              </div>
+            </div>
+
+            <Link
+              to="/admin/supervisors"
+              className={`bg-white dark:bg-[#101E42] border p-5 rounded-2xl shadow-sm space-y-2 transition hover:-translate-y-0.5 ${
+                (adminStats?.unassigned_projects ?? unassignedProjects.length) > 0
+                  ? 'border-amber-300 dark:border-amber-500/40'
+                  : 'border-slate-300/80 dark:border-[#2499F2]/20'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_unassigned')}</span>
+                <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center">
+                  <AlertTriangle className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="text-3xl font-black text-amber-600 dark:text-amber-400 font-mono">
+                {adminStats ? adminStats.unassigned_projects : unassignedProjects.length}
+              </p>
+              <span className="text-[11px] font-bold text-[#2499F2] inline-flex items-center gap-1">
+                <span>{t('admin_dashboard.assign_now')}</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </span>
+            </Link>
+
+            <Link
+              to="/admin/supervisors"
+              className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-2 transition hover:-translate-y-0.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_supervisors')}</span>
+                <div className="w-9 h-9 rounded-xl bg-[#28C8C0]/15 text-[#28C8C0] flex items-center justify-center">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="text-3xl font-black text-slate-900 dark:text-white font-mono">
+                {adminStats?.total_supervisors ?? 0}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                {t('admin_dashboard.kpi_admins')}: <span className="font-mono text-slate-800 dark:text-white">{adminStats?.total_admins ?? 0}</span>
+              </p>
+            </Link>
+
+            <Link
+              to="/admin/users"
+              className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-2 transition hover:-translate-y-0.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_students')} &amp; {t('admin_dashboard.kpi_companies')}</span>
+                <div className="w-9 h-9 rounded-xl bg-[#2499F2]/10 text-[#2499F2] flex items-center justify-center">
+                  <Users className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="flex items-baseline gap-3">
+                <span className="text-3xl font-black text-slate-900 dark:text-white font-mono">{adminStats?.total_students ?? 0}</span>
+                <span className="text-xs font-bold text-[#2499F2] font-mono">/ {adminStats?.total_companies ?? 0} {t('admin_dashboard.kpi_companies')}</span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {t('admin_dashboard.inactive_accounts', { count: adminStats?.inactive_users ?? 0 })}
+              </p>
+            </Link>
+
+            <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_pending_apps')}</span>
+                <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-500 flex items-center justify-center">
+                  <Clock className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="text-3xl font-black text-slate-900 dark:text-white font-mono">
+                {adminStats?.pending_applications ?? 0}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                {t('admin_dashboard.apps_section')}: <span className="font-mono">{adminStats?.total_applications ?? applications.length}</span>
+              </p>
+            </div>
+
+            <Link
+              to="/supervisor/reports"
+              className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-2 transition hover:-translate-y-0.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-400">{t('admin_dashboard.kpi_pending_reports')}</span>
+                <div className="w-9 h-9 rounded-xl bg-[#28C8C0]/10 text-[#28C8C0] flex items-center justify-center">
+                  <FileText className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="text-3xl font-black text-slate-900 dark:text-white font-mono">
+                {adminStats?.pending_reports ?? 0}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                {t('admin_dashboard.reports_section')}: <span className="font-mono">{adminStats?.total_reports ?? reportsTimeline.length}</span>
+              </p>
+            </Link>
+          </div>
+
+          {/* Analytics Charts */}
+          {adminStats && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {/* Chart 1: Projects by Status & Assignment */}
+              <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-3">
+                <h3 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-[#2499F2]" />
+                  <span>{t('admin_dashboard.chart_projects_title')}</span>
+                </h3>
+                {[
+                  { label: t('admin_dashboard.status_approved'), value: adminStats.approved_projects, color: 'bg-emerald-500' },
+                  { label: t('admin_dashboard.status_pending'), value: adminStats.pending_projects, color: 'bg-amber-500' },
+                  { label: t('admin_dashboard.status_rejected'), value: adminStats.rejected_projects, color: 'bg-rose-500' },
+                  { label: t('admin_dashboard.status_unassigned'), value: adminStats.unassigned_projects, color: 'bg-[#2499F2]' },
+                ].map((bar) => {
+                  const pct = adminStats.total_projects > 0 ? Math.round((bar.value / adminStats.total_projects) * 100) : 0;
+                  return (
+                    <div key={bar.label} className="space-y-1">
+                      <div className="flex justify-between text-[11px] font-semibold">
+                        <span className="text-slate-700 dark:text-slate-300">{bar.label}</span>
+                        <span className="font-mono text-slate-900 dark:text-white">{bar.value} ({pct}%)</span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-[#0B152E] overflow-hidden">
+                        <div className={`h-full ${bar.color} rounded-full transition-all duration-500`} style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Chart 2: Accounts by Role */}
+              <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-3">
+                <h3 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <PieChart className="w-4 h-4 text-[#28C8C0]" />
+                  <span>{t('admin_dashboard.chart_users_title')}</span>
+                </h3>
+                {(() => {
+                  const totalUsersCount =
+                    (adminStats.total_students || 0) +
+                    (adminStats.total_companies || 0) +
+                    (adminStats.total_supervisors || 0) +
+                    (adminStats.total_admins || 0);
+                  return [
+                    { label: t('admin_dashboard.kpi_students'), value: adminStats.total_students, color: 'bg-[#2499F2]' },
+                    { label: t('admin_dashboard.kpi_companies'), value: adminStats.total_companies, color: 'bg-[#28C8C0]' },
+                    { label: t('admin_dashboard.kpi_supervisors'), value: adminStats.total_supervisors, color: 'bg-amber-500' },
+                    { label: t('admin_dashboard.kpi_admins'), value: adminStats.total_admins, color: 'bg-indigo-500' },
+                  ].map((item) => {
+                    const pct = totalUsersCount > 0 ? Math.round((item.value / totalUsersCount) * 100) : 0;
+                    return (
+                      <div key={item.label} className="space-y-1">
+                        <div className="flex justify-between text-[11px] font-semibold">
+                          <span className="text-slate-700 dark:text-slate-300">{item.label}</span>
+                          <span className="font-mono text-slate-900 dark:text-white">{item.value} ({pct}%)</span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-[#0B152E] overflow-hidden">
+                          <div className={`h-full ${item.color} rounded-full transition-all duration-500`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+
+              {/* Chart 3: Academic Pipeline + Top Skills */}
+              <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-3">
+                <h3 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-500" />
+                  <span>{t('admin_dashboard.chart_pipeline_title')}</span>
+                </h3>
+                <div className="space-y-2 text-[11px]">
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B152E] flex items-center justify-between">
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">{t('admin_dashboard.apps_section')}</span>
+                    <span className="font-mono text-slate-900 dark:text-white">
+                      {adminStats.academically_approved_applications} ✓ / {adminStats.pending_applications} ⏳ / {adminStats.rejected_applications} ✕
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B152E] flex items-center justify-between">
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">{t('admin_dashboard.reports_section')}</span>
+                    <span className="font-mono text-slate-900 dark:text-white">
+                      {adminStats.approved_reports} ✓ / {adminStats.pending_reports} ⏳ / {adminStats.needs_changes_reports} ⚠
+                    </span>
+                  </div>
+                </div>
+                {adminStats.top_skills?.length > 0 && (
+                  <div className="pt-2 border-t border-slate-200 dark:border-white/10">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block mb-1.5">{t('admin_dashboard.chart_skills_title')}</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {adminStats.top_skills.map((sk) => (
+                        <span key={sk.name} className="text-[10px] font-mono px-2 py-0.5 rounded-lg bg-[#2499F2]/10 text-[#1875bb] dark:text-[#77DCC1] border border-[#2499F2]/20">
+                          {sk.name} ({sk.count})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Unassigned Projects + Recent Audit Activity */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500" />
+                  <span>{t('admin_dashboard.unassigned_panel_title')}</span>
+                </h3>
+                <Link to="/admin/supervisors" className="text-xs font-bold text-[#2499F2] hover:underline">
+                  {t('admin_dashboard.assign_now')}
+                </Link>
+              </div>
+              {unassignedProjects.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-4">{t('admin_dashboard.unassigned_empty')}</p>
+              ) : (
+                <div className="space-y-2">
+                  {unassignedProjects.slice(0, 5).map((p) => (
+                    <div key={p.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B152E] border border-slate-200 dark:border-white/10 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900 dark:text-white truncate">{p.title}</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                          <Building2 className="w-3 h-3" />
+                          <span>{p.company_name || t('admin_dashboard.no_company')}</span>
+                        </p>
+                      </div>
+                      <Link
+                        to="/admin/supervisors"
+                        className="px-2.5 py-1 rounded-lg bg-[#2499F2]/15 text-[#1875bb] dark:text-[#28C8C0] font-bold text-[11px] shrink-0"
+                      >
+                        {t('admin_dashboard.assign_now')}
+                      </Link>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white dark:bg-[#101E42] border border-slate-300/80 dark:border-[#2499F2]/20 p-5 rounded-2xl shadow-sm space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-[#28C8C0]" />
+                  <span>{t('admin_dashboard.recent_activity_title')}</span>
+                </h3>
+                <Link to="/manage/logs" className="text-xs font-bold text-[#2499F2] hover:underline">
+                  {t('admin_dashboard.view_all_logs')}
+                </Link>
+              </div>
+              {!adminStats?.recent_audit_logs?.length ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-4">{t('admin_dashboard.recent_activity_empty')}</p>
+              ) : (
+                <div className="space-y-2">
+                  {adminStats.recent_audit_logs.slice(0, 6).map((log) => (
+                    <div key={log.id} className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B152E] border border-slate-200 dark:border-white/10 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#2499F2]/10 text-[#1875bb] dark:text-[#77DCC1] font-bold">
+                          {log.action}
+                        </span>
+                        <p className="font-semibold text-slate-800 dark:text-slate-200 truncate mt-1">
+                          {log.actor_name || t('admin_logs.system_actor')} → {log.target_label || `${log.target_type} #${log.target_id || ''}`}
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        {log.created_at ? new Date(log.created_at).toLocaleDateString(isRtl ? 'ar-EG' : 'en-US') : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* أ) بطاقات إحصائيات الطالب (student): مشروعي، حالة المراجعة، المشاريع المحفوظة، المهارات */}
       {currentUser.role === 'student' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

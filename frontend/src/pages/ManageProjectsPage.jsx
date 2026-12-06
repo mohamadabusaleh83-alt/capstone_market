@@ -14,20 +14,28 @@ import {
   Clock,
   ChevronRight,
   ShieldCheck,
-  Trash2
+  Trash2,
+  Eye,
+  X,
+  XCircle,
+  Building2
 } from 'lucide-react';
 
 export default function ManageProjectsPage() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { currentUser } = useAuth();
   const { isRtl, rawProjects, showToast, approveProject, deleteProject } = useApp();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [assignmentFilter, setAssignmentFilter] = useState('all'); // 'all' | 'unassigned' | 'assigned'
+  const [detailProject, setDetailProject] = useState(null);
   const [projectToDelete, setProjectToDelete] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const isSupervisorOrAdmin = user?.role === 'supervisor' || user?.role === 'admin';
+  const canManageProject = (project) =>
+    currentUser?.role === 'admin' ||
+    (currentUser?.role === 'supervisor' && Boolean(project?.supervisor_id && project.supervisor_id === currentUser?.id));
 
   // المشاريع الحقيقية فقط (لا قائمة احتياطية مختلقة)، مع الحقول الفعلية القادمة من الـ API
   const toRow = (p) => ({ ...p, major: p.category || '', supervisor: p.supervisor_name || '' });
@@ -38,15 +46,15 @@ export default function ManageProjectsPage() {
   }, [rawProjects]);
 
   const handleQuickApprove = async (id) => {
-    setProjectsList((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, status: 'approved' } : p))
-    );
     try {
       if (approveProject) await approveProject(id, 'approved');
+      setProjectsList((prev) =>
+        prev.map((p) => (p.id === id ? { ...p, status: 'approved' } : p))
+      );
+      showToast(isRtl ? 'تم اعتماد المشروع وتحديث سجله الأكاديمي بنجاح!' : 'Project approved successfully!', 'success');
     } catch {
-      // Ignored
+      // Error toast shown by AppContext
     }
-    showToast(isRtl ? 'تم اعتماد المشروع وتحديث سجله الأكاديمي بنجاح!' : 'Project approved successfully!', 'success');
   };
 
   const handleDeleteConfirm = async () => {
@@ -75,11 +83,18 @@ export default function ManageProjectsPage() {
   };
 
   const filtered = projectsList.filter((p) => {
+    const q = searchTerm.toLowerCase();
     const matchesSearch =
-      p.title?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      p.major?.toLowerCase().includes(searchTerm.toLowerCase());
-    if (statusFilter === 'all') return matchesSearch;
-    return matchesSearch && p.status === statusFilter;
+      !q ||
+      p.title?.toLowerCase().includes(q) ||
+      p.major?.toLowerCase().includes(q) ||
+      p.company_name?.toLowerCase().includes(q) ||
+      p.supervisor?.toLowerCase().includes(q);
+    const matchesStatus = statusFilter === 'all' || p.status === statusFilter;
+    const matchesAssignment =
+      assignmentFilter === 'all' ||
+      (assignmentFilter === 'unassigned' ? !p.supervisor_id : Boolean(p.supervisor_id));
+    return matchesSearch && matchesStatus && matchesAssignment;
   });
 
   return (
@@ -177,6 +192,29 @@ export default function ManageProjectsPage() {
           >
             {isRtl ? 'بانتظار المراجعة' : 'Pending'}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setStatusFilter('rejected')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
+              statusFilter === 'rejected'
+                ? 'bg-rose-600 text-white shadow-sm'
+                : 'bg-slate-100 dark:bg-[#0B152E] text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {t('admin_dashboard.status_rejected')}
+          </button>
+
+          <select
+            value={assignmentFilter}
+            onChange={(e) => setAssignmentFilter(e.target.value)}
+            aria-label={t('admin_supervisors.current_supervisor')}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-[#0B152E] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10"
+          >
+            <option value="all">{t('admin_supervisors.filter_all')}</option>
+            <option value="unassigned">{t('admin_supervisors.filter_unassigned')}</option>
+            <option value="assigned">{t('admin_supervisors.filter_assigned')}</option>
+          </select>
         </div>
       </div>
 
@@ -200,8 +238,14 @@ export default function ManageProjectsPage() {
                   key={project.id}
                   className="hover:bg-slate-50/80 dark:hover:bg-[#152550]/40 transition-colors"
                 >
-                  <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-white max-w-xs truncate">
-                    {project.title}
+                  <td className="py-3.5 px-4 max-w-xs">
+                    <div className="font-bold text-slate-900 dark:text-white truncate">{project.title}</div>
+                    {project.company_name && (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5 truncate">
+                        <Building2 className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{project.company_name}</span>
+                      </div>
+                    )}
                   </td>
                   <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">
                     {project.major ? <MajorBadge major={project.major} /> : '—'}
@@ -211,32 +255,48 @@ export default function ManageProjectsPage() {
                     <span>{project.supervisor || (isRtl ? 'لم يُسند بعد' : 'Not assigned yet')}</span>
                   </td>
                   <td className="py-3.5 px-4 text-center font-mono text-slate-500">
-                    {project.currentMembers || 2} / {project.maxMembers || 4}
+                    {project.currentMembers ?? 0} / {project.maxMembers || 4}
                   </td>
                   <td className="py-3.5 px-4 text-center">
                     <span
                       className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
                         project.status === 'approved'
                           ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25'
-                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/25'
+                          : project.status === 'rejected'
+                            ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25'
+                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/25'
                       }`}
                     >
                       {project.status === 'approved' ? (
                         <>
                           <CheckCircle2 className="w-3 h-3" />
-                          <span>{isRtl ? 'معتمد' : 'Approved'}</span>
+                          <span>{t('admin_dashboard.status_approved')}</span>
+                        </>
+                      ) : project.status === 'rejected' ? (
+                        <>
+                          <XCircle className="w-3 h-3" />
+                          <span>{t('admin_dashboard.status_rejected')}</span>
                         </>
                       ) : (
                         <>
                           <Clock className="w-3 h-3" />
-                          <span>{isRtl ? 'قيد المراجعة' : 'Pending'}</span>
+                          <span>{t('admin_dashboard.status_pending')}</span>
                         </>
                       )}
                     </span>
                   </td>
                   <td className="py-3.5 px-4 text-end">
                     <div className="flex items-center justify-end gap-2">
-                      {project.status === 'pending' ? (
+                      <button
+                        type="button"
+                        onClick={() => setDetailProject(project)}
+                        className="p-1.5 rounded-lg text-[#2499F2] hover:bg-[#2499F2]/10 transition-colors cursor-pointer"
+                        title={t('admin_users.view_details')}
+                        aria-label={t('admin_users.view_details')}
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      {project.status === 'pending' && canManageProject(project) ? (
                         <button
                           type="button"
                           onClick={() => handleQuickApprove(project.id)}
@@ -252,7 +312,7 @@ export default function ManageProjectsPage() {
                           {isRtl ? 'عرض التقارير' : 'Reports'}
                         </Link>
                       )}
-                      {isSupervisorOrAdmin && (
+                      {canManageProject(project) && (
                         <button
                           type="button"
                           onClick={() => setProjectToDelete(project)}
@@ -272,10 +332,62 @@ export default function ManageProjectsPage() {
         </div>
       </div>
 
+      {/* مودال تفاصيل المشروع */}
+      {detailProject && (
+        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white dark:bg-[#101E42] border border-slate-200 dark:border-[#2499F2]/30 rounded-2xl w-full max-w-lg p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-2.5">
+              <h3 className="text-sm font-black text-slate-900 dark:text-white">{detailProject.title}</h3>
+              <button type="button" onClick={() => setDetailProject(null)} aria-label={t('common.cancel')} className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+              {detailProject.description || '—'}
+            </p>
+            <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-[#0B152E] p-3 rounded-xl">
+              <div>
+                <span className="text-[10px] text-slate-400 block">{t('reports.project_label')}</span>
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {detailProject.status === 'approved'
+                    ? t('admin_dashboard.status_approved')
+                    : detailProject.status === 'rejected'
+                      ? t('admin_dashboard.status_rejected')
+                      : t('admin_dashboard.status_pending')}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-400 block">{t('admin_supervisors.current_supervisor')}</span>
+                <span className="font-bold text-slate-900 dark:text-white">{detailProject.supervisor || t('admin_supervisors.unassigned_badge')}</span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-400 block">{t('company.capacity')}</span>
+                <span className="font-mono font-bold text-slate-900 dark:text-white">{detailProject.currentMembers ?? 0} / {detailProject.maxMembers || 4}</span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-400 block">{t('admin_dashboard.kpi_companies')}</span>
+                <span className="font-semibold text-slate-900 dark:text-white">{detailProject.company_name || t('admin_dashboard.no_company')}</span>
+              </div>
+            </div>
+            {currentUser?.role === 'admin' && (
+              <div className="flex justify-end">
+                <Link
+                  to="/admin/supervisors"
+                  onClick={() => setDetailProject(null)}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#2499F2] text-white text-xs font-bold"
+                >
+                  {t('admin_dashboard.manage_supervisors')}
+                </Link>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* مودال تأكيد الحذف النهائي */}
       <DeleteProjectModal
         isOpen={Boolean(projectToDelete)}
-        projectTitle={projectToDelete?.title}
+        project={projectToDelete}
         onClose={() => setProjectToDelete(null)}
         onConfirm={handleDeleteConfirm}
         isDeleting={isDeleting}

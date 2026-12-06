@@ -10,7 +10,13 @@ export function AuthProvider({ children }) {
     if (typeof window === 'undefined') return null;
     const saved = localStorage.getItem('app_user_role');
     const token = localStorage.getItem('token');
-    return (saved && token) ? JSON.parse(saved) : null;
+    if (!saved || !token) return null;
+    try {
+      return JSON.parse(saved);
+    } catch {
+      localStorage.removeItem('app_user_role');
+      return null;
+    }
   });
 
   const [isLoadingAuth, setIsLoadingAuth] = useState(false);

@@ -30,74 +30,128 @@ from database import engine, get_db
 
 logger = logging.getLogger("capstone_api")
 
-# تسجيل عمود ai_analysis على نموذج Project قبل تهيئة الجداول (Phase 2)
-if not hasattr(models.Project, "ai_analysis"):
-    from sqlalchemy import Column, Text
-    models.Project.ai_analysis = Column("ai_analysis", Text, nullable=True)
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    val = os.getenv(name)
+    if val is None or not val.strip():
+        return default
+    return val.strip().lower() not in ("0", "false", "no", "off")
 
-# إنشاء الجداول تلقائياً إن لم تكن موجودة مسبقاً
-models.Base.metadata.create_all(bind=engine)
 
-# التحقق من وجود الأعمدة والقيود الحديثة في قاعدة البيانات (PostgreSQL/SQLite) دون تعطيل التشغيل
-with engine.connect() as conn:
+def verify_required_schema(db_engine) -> None:
+    """التحقق للقراءة فقط من وجود الجداول والأعمدة الأساسية عند تعطيل DDL التلقائي عند الإقلاع."""
     from sqlalchemy import inspect as sa_inspect
-    inspector = sa_inspect(engine)
+
+    inspector = sa_inspect(db_engine)
     existing_tables = set(inspector.get_table_names())
+    required_tables = {
+        "users": {"id", "email", "password_hash", "role", "token_version", "is_active"},
+        "student_profiles": {"id", "user_id", "cv_key"},
+        "projects": {"id", "title", "status", "max_members", "supervisor_id", "ai_analysis", "created_by"},
+        "reports": {"id", "project_id", "student_id", "title", "file_key", "status"},
+        "applications": {"id", "project_id", "student_id", "status"},
+        "messages": {"id", "project_id", "sender_id", "recipient_id", "conversation_type", "text"},
+        "notifications": {"id", "user_id", "project_id", "related_application_id", "notification_type", "is_read"},
+        "favorites": {"id", "user_id", "project_id"},
+        "audit_logs": {"id", "actor_id", "action", "target_type", "target_id", "created_at"},
+    }
+    missing = []
+    for table, req_cols in required_tables.items():
+        if table not in existing_tables:
+            missing.append(f"missing table '{table}'")
+            continue
+        actual_cols = {c["name"] for c in inspector.get_columns(table)}
+        for col in sorted(req_cols - actual_cols):
+            missing.append(f"missing column '{table}.{col}'")
+    if missing:
+        raise RuntimeError(
+            "Database schema validation failed while ENABLE_STARTUP_DDL is disabled ("
+            + ", ".join(missing[:10])
+            + "). Apply backend/migrations/002_phase2_ai_analysis_and_indexes.sql and 003_phase2_admin_audit_logs.sql before booting with ENABLE_STARTUP_DDL=false."
+        )
 
-    def add_col_if_missing(table: str, col: str, ddl_type: str):
-        if table in existing_tables:
-            cols = {c["name"] for c in inspector.get_columns(table)}
-            if col not in cols:
-                try:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"))
-                    conn.commit()
-                except Exception as e:
-                    logger.debug(f"Could not add {col} to {table}: {e}")
 
-    add_col_if_missing("projects", "status", "VARCHAR DEFAULT 'pending'")
-    add_col_if_missing("projects", "max_members", "INTEGER DEFAULT 4")
-    add_col_if_missing("projects", "category", "VARCHAR(100)")
-    add_col_if_missing("projects", "stipend", "VARCHAR(100)")
-    add_col_if_missing("projects", "company_name", "VARCHAR(150)")
-    add_col_if_missing("projects", "supervisor_id", "INTEGER")
-    add_col_if_missing("projects", "supervisor_feedback", "TEXT")
-    add_col_if_missing("projects", "decided_at", "TIMESTAMP")
-    add_col_if_missing("projects", "rejected_at", "TIMESTAMP")
-    add_col_if_missing("users", "phone", "VARCHAR(50)")
-    add_col_if_missing("users", "skills", "TEXT DEFAULT ''")
-    add_col_if_missing("users", "token_version", "INTEGER NOT NULL DEFAULT 0")
-    add_col_if_missing("users", "website", "VARCHAR(255)")
-    add_col_if_missing("users", "industry", "VARCHAR(150)")
-    add_col_if_missing("users", "is_active", "BOOLEAN NOT NULL DEFAULT 1" if engine.dialect.name == "sqlite" else "BOOLEAN NOT NULL DEFAULT TRUE")
-    add_col_if_missing("users", "settings", "TEXT")
-    add_col_if_missing("student_profiles", "bio", "TEXT")
-    add_col_if_missing("student_profiles", "portfolio_url", "VARCHAR(255)")
-    add_col_if_missing("student_profiles", "course", "VARCHAR(100)")
-    add_col_if_missing("student_profiles", "university", "VARCHAR(150)")
-    add_col_if_missing("student_profiles", "cv_key", "VARCHAR(255)")
-    add_col_if_missing("applications", "created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
-    add_col_if_missing("applications", "feedback", "TEXT")
-    add_col_if_missing("reports", "file_key", "VARCHAR(255)")
-    add_col_if_missing("notifications", "title_en", "VARCHAR(200)")
-    add_col_if_missing("notifications", "message_en", "TEXT")
-    add_col_if_missing("notifications", "project_id", "INTEGER")
-    add_col_if_missing("notifications", "related_project_id", "INTEGER")
-    add_col_if_missing("notifications", "related_application_id", "INTEGER")
-    add_col_if_missing("notifications", "notification_type", "VARCHAR(50) DEFAULT 'general'")
-    add_col_if_missing("messages", "conversation_type", "VARCHAR(50) DEFAULT 'company_student'")
-    add_col_if_missing("messages", "recipient_id", "INTEGER")
-    add_col_if_missing("projects", "ai_analysis", "TEXT")
+def ensure_schema_on_startup(db_engine) -> None:
+    """إنشاء الجداول والأعمدة والفهارس عند الإقلاع، أو التحقق فقط عند ضبط ENABLE_STARTUP_DDL=false."""
+    if not _env_flag_enabled("ENABLE_STARTUP_DDL", default=True):
+        verify_required_schema(db_engine)
+        logger.info("Startup DDL disabled via ENABLE_STARTUP_DDL=false; required schema verified.")
+        return
 
-    for stmt in [
-        "CREATE INDEX IF NOT EXISTS ix_notifications_project_id ON notifications (project_id)",
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_project_student_app ON applications (project_id, student_id)",
-        "CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title VARCHAR(200) NOT NULL, description TEXT, file_url VARCHAR(255), status VARCHAR(30) DEFAULT 'pending', supervisor_feedback TEXT, grade VARCHAR(50), deadline_date VARCHAR(50), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
-    ]:
-        try:
-            conn.execute(text(stmt))
-            conn.commit()
-        except Exception as e:
-            logger.debug(f"DB check ({stmt}): {e}")
+    models.Base.metadata.create_all(bind=db_engine)
+
+    # التحقق من وجود الأعمدة والقيود الحديثة في قاعدة البيانات (PostgreSQL/SQLite) دون تعطيل التشغيل
+    with db_engine.connect() as conn:
+        from sqlalchemy import inspect as sa_inspect
+        inspector = sa_inspect(db_engine)
+        existing_tables = set(inspector.get_table_names())
+
+        def add_col_if_missing(table: str, col: str, ddl_type: str):
+            if table in existing_tables:
+                cols = {c["name"] for c in inspector.get_columns(table)}
+                if col not in cols:
+                    try:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"))
+                        conn.commit()
+                    except Exception as e:
+                        conn.rollback()
+                        logger.debug(f"Could not add {col} to {table}: {e}")
+
+        add_col_if_missing("projects", "status", "VARCHAR DEFAULT 'pending'")
+        add_col_if_missing("projects", "max_members", "INTEGER DEFAULT 4")
+        add_col_if_missing("projects", "category", "VARCHAR(100)")
+        add_col_if_missing("projects", "stipend", "VARCHAR(100)")
+        add_col_if_missing("projects", "company_name", "VARCHAR(150)")
+        add_col_if_missing("projects", "supervisor_id", "INTEGER")
+        add_col_if_missing("projects", "supervisor_feedback", "TEXT")
+        add_col_if_missing("projects", "decided_at", "TIMESTAMP")
+        add_col_if_missing("projects", "rejected_at", "TIMESTAMP")
+        add_col_if_missing("users", "phone", "VARCHAR(50)")
+        add_col_if_missing("users", "skills", "TEXT DEFAULT ''")
+        add_col_if_missing("users", "token_version", "INTEGER NOT NULL DEFAULT 0")
+        add_col_if_missing("users", "website", "VARCHAR(255)")
+        add_col_if_missing("users", "industry", "VARCHAR(150)")
+        add_col_if_missing("users", "is_active", "BOOLEAN NOT NULL DEFAULT 1" if db_engine.dialect.name == "sqlite" else "BOOLEAN NOT NULL DEFAULT TRUE")
+        add_col_if_missing("users", "settings", "TEXT")
+        add_col_if_missing("student_profiles", "bio", "TEXT")
+        add_col_if_missing("student_profiles", "portfolio_url", "VARCHAR(255)")
+        add_col_if_missing("student_profiles", "course", "VARCHAR(100)")
+        add_col_if_missing("student_profiles", "university", "VARCHAR(150)")
+        add_col_if_missing("student_profiles", "cv_key", "VARCHAR(255)")
+        add_col_if_missing("applications", "created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        add_col_if_missing("applications", "feedback", "TEXT")
+        add_col_if_missing("reports", "file_key", "VARCHAR(255)")
+        add_col_if_missing("notifications", "title_en", "VARCHAR(200)")
+        add_col_if_missing("notifications", "message_en", "TEXT")
+        add_col_if_missing("notifications", "project_id", "INTEGER")
+        add_col_if_missing("notifications", "related_project_id", "INTEGER")
+        add_col_if_missing("notifications", "related_application_id", "INTEGER")
+        add_col_if_missing("notifications", "notification_type", "VARCHAR(50) DEFAULT 'general'")
+        add_col_if_missing("messages", "conversation_type", "VARCHAR(50) DEFAULT 'company_student'")
+        add_col_if_missing("messages", "recipient_id", "INTEGER")
+        add_col_if_missing("projects", "ai_analysis", "TEXT")
+
+        for stmt in [
+            "CREATE INDEX IF NOT EXISTS ix_notifications_project_id ON notifications (project_id)",
+            "CREATE INDEX IF NOT EXISTS ix_projects_supervisor_id ON projects (supervisor_id)",
+            "CREATE INDEX IF NOT EXISTS ix_projects_created_by ON projects (created_by)",
+            "CREATE INDEX IF NOT EXISTS ix_applications_project_id ON applications (project_id)",
+            "CREATE INDEX IF NOT EXISTS ix_applications_student_id ON applications (student_id)",
+            "CREATE INDEX IF NOT EXISTS ix_reports_project_id ON reports (project_id)",
+            "CREATE INDEX IF NOT EXISTS ix_messages_project_id ON messages (project_id)",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs (created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_action ON audit_logs (action)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_project_student_app ON applications (project_id, student_id)",
+            "CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title VARCHAR(200) NOT NULL, description TEXT, file_url VARCHAR(255), file_key VARCHAR(255), status VARCHAR(30) DEFAULT 'pending', supervisor_feedback TEXT, grade VARCHAR(50), deadline_date VARCHAR(50), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+        ]:
+            try:
+                conn.execute(text(stmt))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logger.debug(f"DB check ({stmt}): {e}")
+
+
+ensure_schema_on_startup(engine)
 
 # ملاحظة أمنية: لا يتم إنشاء أي حسابات تجريبية عند الإقلاع. للتطوير المحلي فقط: python seed.py
 
@@ -208,15 +262,19 @@ def user_from_token(token: Optional[str], db: Session) -> Optional[models.User]:
     if not token:
         return None
     payload = utils.decode_access_token(token)
-    if not payload:
+    if not payload or payload.get("purpose") is not None:
         return None
     user_id = utils.user_id_from_payload(payload)
     if user_id is None:
         return None
+    try:
+        token_tv = int(payload.get("tv", 0) or 0)
+    except (ValueError, TypeError):
+        return None
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if user is None:
         return None
-    if int(payload.get("tv", 0) or 0) != (user.token_version or 0):
+    if token_tv != (user.token_version or 0):
         return None
     if user.is_active is False:
         return None
@@ -252,24 +310,56 @@ def get_optional_user(
     return user_from_token(token, db)
 
 
-def visible_projects_query(query, user: Optional[models.User]):
-    """قواعد ظهور المشاريع: الزائر يرى المعتمد فقط، الطالب والشركة يريان المعتمد ومشاريعهم بأي حالة، المشرف والأدمن يرون الكل"""
-    user_role = (user.role or "").lower() if user else ""
-    if user_role in ("supervisor", "admin"):
-        return query
-    if user:
-        return query.filter(or_(models.Project.status == "approved", models.Project.created_by == user.id))
-    return query.filter(models.Project.status == "approved")
+def is_active_user(user: Optional[models.User]) -> bool:
+    """التحقق من صلاحية كائن المستخدم وأنه نشط ويمتلك معرّفاً صالحاً"""
+    return bool(
+        user is not None
+        and getattr(user, "id", None) is not None
+        and getattr(user, "is_active", True) is not False
+    )
 
 
-def supervisor_can_manage(project: Optional[models.Project], user: models.User) -> bool:
-    """الأدمن يدير كل المشاريع؛ المشرف يدير المشاريع غير المسندة أو المسندة إليه فقط"""
-    user_role = (user.role or "").lower()
-    if user_role == "admin":
-        return True
-    if user_role != "supervisor":
+def _normalized_role(user: Optional[models.User]) -> str:
+    return (getattr(user, "role", None) or "").strip().lower()
+
+
+def is_valid_supervisor_assignee(user: Optional[models.User]) -> bool:
+    """هل الحساب صالح لإسناده كمشرف أكاديمي: حساب نشط برتبة supervisor حصراً (لا admin أو غيره)"""
+    return is_active_user(user) and _normalized_role(user) == "supervisor"
+
+
+def is_assigned_supervisor(project: Optional[models.Project], user: Optional[models.User]) -> bool:
+    """هل المستخدم مشرف أكاديمي نشط معيَّن صراحةً لهذا المشروع"""
+    if project is None or not is_active_user(user):
         return False
-    return project is None or project.supervisor_id in (None, user.id)
+    return _normalized_role(user) == "supervisor" and bool(project.supervisor_id and project.supervisor_id == user.id)
+
+
+def visible_projects_query(query, user: Optional[models.User]):
+    """قواعد ظهور المشاريع: الزائر/غير النشط يرى المعتمد فقط؛ الطالب والشركة يريان المعتمد ومشاريعهم؛ المشرف يرى المعتمد العام ومشاريعه المسندة أو المنشأة؛ الأدمن يرى الكل"""
+    if not is_active_user(user):
+        return query.filter(models.Project.status == "approved")
+    user_role = _normalized_role(user)
+    if user_role == "admin":
+        return query
+    if user_role == "supervisor":
+        return query.filter(
+            or_(
+                models.Project.status == "approved",
+                models.Project.supervisor_id == user.id,
+                models.Project.created_by == user.id,
+            )
+        )
+    return query.filter(or_(models.Project.status == "approved", models.Project.created_by == user.id))
+
+
+def supervisor_can_manage(project: Optional[models.Project], user: Optional[models.User]) -> bool:
+    """الأدمن النشط يدير المشاريع دون اعتماد على supervisor_id؛ المشرف النشط يدير المشاريع المسندة إليه صراحةً فقط"""
+    if project is None or not is_active_user(user):
+        return False
+    if _normalized_role(user) == "admin":
+        return True
+    return is_assigned_supervisor(project, user)
 
 
 def require_role(allowed_roles: List[str]):
@@ -298,6 +388,7 @@ def require_role(allowed_roles: List[str]):
 
 
 APPROVED_MEMBER_STATUSES = ["academically_approved", "accepted"]  # "accepted" = بيانات قديمة
+PAGE_MAX_LIMIT = 200
 
 
 def is_approved_member(project_id: int, user_id: int, db: Session) -> bool:
@@ -376,11 +467,13 @@ def create_notification(
             logger.warning(f"Blocked sending {notification_type} notification to company user {user_id}")
             return None
 
-        # منع تكرار الإشعارات المتطابقة غير المقروءة للحدث نفسه
+        # منع تكرار الإشعارات المتطابقة غير المقروءة للحدث نفسه دون إسقاط الإشعارات المميزة لرسائل أو طلبات مختلفة
         existing = db.query(models.Notification).filter(
             models.Notification.user_id == user_id,
             models.Notification.title == title,
+            models.Notification.message == message,
             models.Notification.project_id == project_id,
+            models.Notification.related_application_id == related_application_id,
             models.Notification.is_read == False
         ).order_by(models.Notification.id.desc()).first()
         if existing:
@@ -406,6 +499,64 @@ def create_notification(
     except Exception as e:
         logger.error(f"Error creating notification for user {user_id}: {e}")
         db.rollback()
+        return None
+
+
+_SENSITIVE_AUDIT_KEYS = {
+    "password", "password_hash", "hashed_password", "new_password",
+    "current_password", "token", "access_token", "refresh_token",
+    "secret", "secret_key", "supabase_service_key",
+}
+
+
+def _serialize_audit_data(data: Optional[dict]) -> Optional[str]:
+    """تسلسل بيانات السجل التدقيقي بصيغة JSON بعد استبعاد أي مفاتيح حساسة تماماً"""
+    if not data:
+        return None
+    sanitized = {
+        k: v for k, v in data.items()
+        if str(k).lower() not in _SENSITIVE_AUDIT_KEYS
+    }
+    if not sanitized:
+        return None
+    return json.dumps(sanitized, ensure_ascii=False, default=str)[:2000]
+
+
+def record_audit_log(
+    db: Session,
+    *,
+    actor: Optional[models.User],
+    action: str,
+    target_type: str,
+    target_id: Optional[int] = None,
+    target_label: Optional[str] = None,
+    details_before: Optional[dict] = None,
+    details_after: Optional[dict] = None,
+    commit: bool = True,
+) -> Optional[models.AuditLog]:
+    """تسجيل عملية إدارية أو أمنية في جدول audit_logs دون كشف أي أسرار أو توكنات"""
+    try:
+        entry = models.AuditLog(
+            actor_id=actor.id if actor else None,
+            actor_name=(actor.full_name[:100] if actor and actor.full_name else None),
+            actor_email=(actor.email[:120] if actor and actor.email else None),
+            actor_role=(actor.role[:20] if actor and actor.role else "system"),
+            action=action[:80],
+            target_type=target_type[:50],
+            target_id=target_id,
+            target_label=(str(target_label)[:200] if target_label else None),
+            details_before=_serialize_audit_data(details_before),
+            details_after=_serialize_audit_data(details_after),
+        )
+        db.add(entry)
+        if commit:
+            db.commit()
+            db.refresh(entry)
+        return entry
+    except Exception as exc:
+        logger.error(f"Error recording audit log ({action}): {exc}")
+        if commit:
+            db.rollback()
         return None
 
 
@@ -480,11 +631,25 @@ def issue_token(user: models.User) -> str:
     )
 
 
+def lock_user_for_update(user_id: int, db: Session) -> Optional[models.User]:
+    """قفل صف المستخدم للتعديل المتزامن الآمن على token_version وكلمة المرور"""
+    return (
+        db.query(models.User)
+        .filter(models.User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+
 @app.post("/logout", summary="تسجيل الخروج")
 def logout(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """تسجيل الخروج: يُبطل كل التوكنات الصادرة لهذا الحساب (على جميع الأجهزة)"""
-    current_user.token_version = (current_user.token_version or 0) + 1
-    db.commit()
+    """تسجيل الخروج: يُبطل كل التوكنات الصادرة لهذا الحساب (على جميع الأجهزة) مع قفل الصف"""
+    locked_user = lock_user_for_update(current_user.id, db)
+    if locked_user:
+        locked_user.token_version = (locked_user.token_version or 0) + 1
+        db.commit()
+        return {"message": i18n.tr("تم تسجيل الخروج بنجاح"), "user_id": locked_user.id}
     return {"message": i18n.tr("تم تسجيل الخروج بنجاح"), "user_id": current_user.id}
 
 
@@ -592,11 +757,14 @@ def get_user_profile_response(user: models.User, db: Session) -> schemas.UserPro
 
 
 def public_portfolio_url(profile: Optional[models.StudentProfile]) -> Optional[str]:
-    """رابط الأعمال الخارجي فقط؛ المسارات القديمة /uploads/... كانت ملفات عامة على قرص Render ولم تعد متاحة"""
+    """رابط الأعمال الخارجي فقط بصيغة http(s)؛ يمنع المسارات القديمة /uploads/ وأي روابط غير آمنة"""
     url = profile.portfolio_url if profile else None
-    if url and url.startswith("/uploads/"):
+    if not url or not isinstance(url, str):
         return None
-    return url
+    cleaned = url.strip()
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return None
+    return cleaned
 
 
 @app.get("/users/me/profile", response_model=schemas.UserProfileResponse)
@@ -774,10 +942,77 @@ async def upload_student_cv(
     }
 
 
-def can_view_student_cv(viewer: models.User, student_id: int, db: Session) -> bool:
-    """السيرة الذاتية: صاحبها، المشرف/الأدمن فقط. لا يمكن للشركات الاطلاع على السير الذاتية للطلاب"""
-    role = (viewer.role or "").lower()
-    return viewer.id == student_id or role in ("supervisor", "admin")
+def get_supervised_student_ids(supervisor_id: Optional[int], db: Session) -> set:
+    """معرّفات الطلاب المرتبطين أكاديمياً بمشاريع مسندة لهذا المشرف (طلب غير مرفوض أو طالب منشئ مشروع)"""
+    if not supervisor_id or db is None:
+        return set()
+    app_student_ids = {
+        row[0]
+        for row in db.query(models.Application.student_id)
+        .join(models.Project, models.Application.project_id == models.Project.id)
+        .filter(
+            models.Project.supervisor_id == supervisor_id,
+            sa_func.lower(models.Application.status) != "rejected",
+        )
+        .all()
+        if row[0] is not None
+    }
+    creator_student_ids = {
+        row[0]
+        for row in db.query(models.Project.created_by)
+        .join(models.User, models.Project.created_by == models.User.id)
+        .filter(
+            models.Project.supervisor_id == supervisor_id,
+            sa_func.lower(models.User.role) == "student",
+        )
+        .all()
+        if row[0] is not None
+    }
+    return app_student_ids | creator_student_ids
+
+
+def is_student_supervised_by(supervisor_id: Optional[int], student_id: Optional[int], db: Session) -> bool:
+    """يتحقق من وجود علاقة أكاديمية فعلية بين الطالب ومشروع مسند لهذا المشرف (طلب نشط، عضو، أو منشئ طالب؛ لا يشمل الطلب المرفوض)"""
+    if not supervisor_id or not student_id or db is None:
+        return False
+    has_active_app = (
+        db.query(models.Application.id)
+        .join(models.Project, models.Application.project_id == models.Project.id)
+        .filter(
+            models.Project.supervisor_id == supervisor_id,
+            models.Application.student_id == student_id,
+            sa_func.lower(models.Application.status) != "rejected",
+        )
+        .first()
+        is not None
+    )
+    if has_active_app:
+        return True
+    return (
+        db.query(models.Project.id)
+        .join(models.User, models.Project.created_by == models.User.id)
+        .filter(
+            models.Project.supervisor_id == supervisor_id,
+            models.Project.created_by == student_id,
+            sa_func.lower(models.User.role) == "student",
+        )
+        .first()
+        is not None
+    )
+
+
+def can_view_student_cv(viewer: Optional[models.User], student_id: Optional[int], db: Session) -> bool:
+    """السيرة الذاتية: صاحبها النشط، الأدمن النشط، أو المشرف المعيَّن على مشروع يرتبط به الطالب أكاديمياً"""
+    if not is_active_user(viewer) or not student_id:
+        return False
+    if viewer.id == student_id:
+        return True
+    role = _normalized_role(viewer)
+    if role == "admin":
+        return True
+    if role == "supervisor":
+        return is_student_supervised_by(viewer.id, student_id, db)
+    return False
 
 
 @app.get("/users/{user_id}/cv")
@@ -810,23 +1045,32 @@ def change_my_password(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """تغيير كلمة المرور للمستخدم الحالي بعد التحقق الأمني من كلمة المرور السابقة"""
-    if not utils.verify_password(pwd_data.current_password, current_user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="كلمة المرور الحالية غير صحيحة"
-        )
+    """تغيير كلمة المرور للمستخدم الحالي مع التحقق تحت قفل الصف وإبطال الجلسات السابقة"""
+    wait = ratelimit.PASSWORD_CHANGE_LIMITER.consume(str(current_user.id))
+    if wait is not None:
+        raise too_many_requests(wait)
     if len(pwd_data.new_password) < schemas.PASSWORD_MIN_LENGTH:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="يجب أن تتكون كلمة المرور الجديدة من 8 خانات على الأقل"
         )
-    current_user.password_hash = utils.hash_password(pwd_data.new_password)
+    locked_user = lock_user_for_update(current_user.id, db)
+    if not locked_user or locked_user.is_active is False:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="جلسة غير صالحة أو منتهية، يرجى تسجيل الدخول مجدداً",
+        )
+    if not utils.verify_password(pwd_data.current_password, locked_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="كلمة المرور الحالية غير صحيحة"
+        )
+    locked_user.password_hash = utils.hash_password(pwd_data.new_password)
     # إبطال كل التوكنات القديمة وإصدار توكن جديد للجلسة الحالية
-    current_user.token_version = (current_user.token_version or 0) + 1
+    locked_user.token_version = (locked_user.token_version or 0) + 1
     db.commit()
-    db.refresh(current_user)
-    return {"message": i18n.tr("تم تحديث كلمة المرور بنجاح"), "access_token": issue_token(current_user), "token_type": "bearer"}
+    db.refresh(locked_user)
+    return {"message": i18n.tr("تم تحديث كلمة المرور بنجاح"), "access_token": issue_token(locked_user), "token_type": "bearer"}
 
 
 def format_user_item(u: models.User):
@@ -851,21 +1095,36 @@ def format_user_item(u: models.User):
 @app.get("/users/", response_model=List[schemas.UserResponse])
 @app.get("/api/users/", response_model=List[schemas.UserResponse])
 def get_users(
+    response: Response = None,
     role: Optional[str] = None,
+    limit: Optional[int] = Query(None, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["supervisor", "admin"]))
 ):
-    """جلب قائمة المستخدمين (للمشرف والأدمن فقط) مع الفلترة بحسب الدور.
-    المشرف الأكاديمي يرى الحسابات النشطة غير الإدارية فقط؛ الشركات ترى المتقدمين عبر مساراتها المخصصة."""
+    """جلب قائمة المستخدمين (للمشرف والأدمن فقط) مع الفلترة والتقسيم وحصر المشرف ببيانات مشاريعه المسندة"""
     from sqlalchemy.orm import joinedload
 
-    viewer_role = (current_user.role or "").lower()
+    viewer_role = _normalized_role(current_user)
     query = db.query(models.User).options(joinedload(models.User.profile))
 
     if viewer_role != "admin":
+        supervised_students = get_supervised_student_ids(current_user.id, db)
+        assigned_owners = {
+            row[0]
+            for row in db.query(models.Project.created_by)
+            .filter(
+                models.Project.supervisor_id == current_user.id,
+                models.Project.created_by.isnot(None),
+            )
+            .all()
+            if row[0] is not None
+        }
+        allowed_user_ids = supervised_students | assigned_owners | {current_user.id}
         query = query.filter(
             models.User.role != "admin",
-            models.User.is_active.isnot(False)
+            models.User.is_active.isnot(False),
+            models.User.id.in_(allowed_user_ids),
         )
 
     if role:
@@ -879,7 +1138,13 @@ def get_users(
             query = query.filter(models.User.role.in_(["company", "partner", "business"]))
         else:
             query = query.filter(models.User.role == r)
-    users = query.order_by(models.User.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.count())
+    off = offset if isinstance(offset, int) else 0
+    query = query.order_by(models.User.id.desc()).offset(off)
+    if isinstance(limit, int):
+        query = query.limit(limit)
+    users = query.all()
     return [format_user_item(u) for u in users]
 
 
@@ -912,11 +1177,73 @@ def clean_skills(skills_str: Optional[str]) -> str:
     return ", ".join(normalized)
 
 
-PAGE_MAX_LIMIT = 200
+def can_view_project_academic_data(project: Optional[models.Project], viewer: Optional[models.User]) -> bool:
+    """هل يحق للمستخدم رؤية البيانات الأكاديمية الخاصة بالمشروع (الملاحظات الأكاديمية وتحليل AI)"""
+    if project is None or not is_active_user(viewer):
+        return False
+    if _normalized_role(viewer) == "admin":
+        return True
+    if is_assigned_supervisor(project, viewer):
+        return True
+    return project.created_by == viewer.id
 
 
-def format_projects(projects: List[models.Project], db: Session) -> List[models.Project]:
-    """تنسيق قائمة مشاريع باستعلامين مجمّعين للمقاعد وإحصائيات الطلبات وأسماء المشرفين"""
+def can_view_project_application_counts(project: Optional[models.Project], viewer: Optional[models.User]) -> bool:
+    """إحصائية عدد المتقدمين: متاحة فقط للأدمن والمشرف المعيَّن على المشروع"""
+    if project is None or not is_active_user(viewer):
+        return False
+    return _normalized_role(viewer) == "admin" or is_assigned_supervisor(project, viewer)
+
+
+def _build_project_response(
+    p: models.Project,
+    *,
+    accepted_cnt: int,
+    submitted_cnt: int,
+    supervisor_name: Optional[str],
+    company_name: Optional[str],
+    viewer: Optional[models.User] = None,
+    include_academic: Optional[bool] = None,
+) -> schemas.ProjectResponse:
+    total_s = p.max_members or 4
+    rem_s = max(0, total_s - accepted_cnt)
+    show_academic = can_view_project_academic_data(p, viewer) if include_academic is None else bool(include_academic)
+    show_app_counts = can_view_project_application_counts(p, viewer)
+    return schemas.ProjectResponse(
+        id=p.id,
+        title=p.title,
+        description=p.description,
+        required_skills=p.required_skills,
+        status=p.status or "pending",
+        max_members=total_s,
+        seats=total_s,
+        total_seats=total_s,
+        remaining_seats=rem_s,
+        current_members=accepted_cnt,
+        available_seats=rem_s,
+        accepted_students_count=accepted_cnt,
+        submitted_applications_count=submitted_cnt if show_app_counts else 0,
+        created_by=p.created_by,
+        created_at=p.created_at,
+        decided_at=p.decided_at,
+        rejected_at=p.rejected_at,
+        category=p.category,
+        stipend=p.stipend,
+        company_name=company_name,
+        supervisor_id=p.supervisor_id,
+        supervisor_name=supervisor_name,
+        supervisor_feedback=p.supervisor_feedback if show_academic else None,
+        ai_analysis=getattr(p, "ai_analysis", None) if show_academic else None,
+    )
+
+
+def format_projects(
+    projects: List[models.Project],
+    db: Session,
+    viewer: Optional[models.User] = None,
+    include_academic: Optional[bool] = None,
+) -> List[schemas.ProjectResponse]:
+    """تنسيق قائمة مشاريع باستعلامين مجمّعين للمقاعد وإحصائيات الطلبات وأسماء المشرفين مع تصفية البيانات الأكاديمية"""
     ids = [p.id for p in projects]
     counts = dict(
         db.query(models.Application.project_id, sa_func.count(models.Application.id)).filter(
@@ -931,44 +1258,46 @@ def format_projects(projects: List[models.Project], db: Session) -> List[models.
     ) if ids else {}
     people_ids = {p.supervisor_id for p in projects if p.supervisor_id} | {p.created_by for p in projects if p.created_by}
     people = {u.id: u for u in db.query(models.User).filter(models.User.id.in_(people_ids)).all()} if people_ids else {}
+    formatted = []
     for p in projects:
-        accepted_cnt = counts.get(p.id, 0)
-        total_s = p.max_members or 4
-        rem_s = max(0, total_s - accepted_cnt)
-        p.current_members = accepted_cnt
-        p.available_seats = rem_s
-        p.seats = total_s
-        p.total_seats = total_s
-        p.remaining_seats = rem_s
-        p.accepted_students_count = accepted_cnt
-        p.submitted_applications_count = submitted_counts.get(p.id, 0)
         sup = people.get(p.supervisor_id)
-        p.supervisor_name = sup.full_name if sup else None
         creator = people.get(p.created_by)
-        if not p.company_name and creator and (creator.role or "").lower() in COMPANY_ROLES:
-            p.company_name = creator.full_name
-    return projects
+        comp_name = p.company_name
+        if not comp_name and creator and _normalized_role(creator) in COMPANY_ROLES:
+            comp_name = creator.full_name
+        formatted.append(
+            _build_project_response(
+                p,
+                accepted_cnt=counts.get(p.id, 0),
+                submitted_cnt=submitted_counts.get(p.id, 0),
+                supervisor_name=sup.full_name if sup else None,
+                company_name=comp_name,
+                viewer=viewer,
+                include_academic=include_academic,
+            )
+        )
+    return formatted
 
 
-def format_project_item(p: models.Project, db: Session):
+def format_project_item(
+    p: models.Project,
+    db: Session,
+    viewer: Optional[models.User] = None,
+) -> schemas.ProjectResponse:
     accepted_cnt = get_project_accepted_members(p.id, db)
-    total_s = p.max_members or 4
-    rem_s = max(0, total_s - accepted_cnt)
-    p.current_members = accepted_cnt
-    p.available_seats = rem_s
-    p.seats = total_s
-    p.total_seats = total_s
-    p.remaining_seats = rem_s
-    p.accepted_students_count = accepted_cnt
-    p.submitted_applications_count = db.query(models.Application).filter(models.Application.project_id == p.id).count()
-    if p.supervisor_id:
-        sup = db.query(models.User).filter(models.User.id == p.supervisor_id).first()
-        p.supervisor_name = sup.full_name if sup else None
-    else:
-        p.supervisor_name = None  # لا مشرف مسند بعد - لا اسم افتراضي مختلق
-    if not p.company_name and p.creator and (p.creator.role or "").lower() in ["company", "partner", "business"]:
-        p.company_name = p.creator.full_name
-    return p
+    submitted_cnt = db.query(models.Application).filter(models.Application.project_id == p.id).count()
+    sup = db.query(models.User).filter(models.User.id == p.supervisor_id).first() if p.supervisor_id else None
+    comp_name = p.company_name
+    if not comp_name and p.creator and _normalized_role(p.creator) in COMPANY_ROLES:
+        comp_name = p.creator.full_name
+    return _build_project_response(
+        p,
+        accepted_cnt=accepted_cnt,
+        submitted_cnt=submitted_cnt,
+        supervisor_name=sup.full_name if sup else None,
+        company_name=comp_name,
+        viewer=viewer,
+    )
 
 
 @app.post("/projects/", response_model=schemas.ProjectResponse, status_code=status.HTTP_201_CREATED)
@@ -1013,21 +1342,33 @@ def create_project(
     db.commit()
     db.refresh(db_project)
 
-    # إشعار المشرفين بوجود مشروع جديد بانتظار الاعتماد
+    # إشعار الإدارة بوجود مشروع جديد غير مسند بانتظار تعيين مشرف واعتماده (دون كشفه لمشرفين غير معنيين)
     if db_project.status == "pending":
-        for sup in db.query(models.User).filter(models.User.role == "supervisor").all():
+        if db_project.supervisor_id:
+            target_recipients = (
+                db.query(models.User)
+                .filter(models.User.id == db_project.supervisor_id, models.User.is_active.isnot(False))
+                .all()
+            )
+        else:
+            target_recipients = (
+                db.query(models.User)
+                .filter(models.User.role == "admin", models.User.is_active.isnot(False))
+                .all()
+            )
+        for recipient in target_recipients:
             create_notification(
                 db=db,
-                user_id=sup.id,
+                user_id=recipient.id,
                 title="مشروع جديد بانتظار الاعتماد ⏳",
-                message=f"قام {current_user.full_name} بطرح مشروع جديد: {db_project.title}. يرجى مراجعته واعتماده أو رفضه.",
+                message=f"قام {current_user.full_name} بطرح مشروع جديد: {db_project.title}. يرجى مراجعته وإسناد مشرف أكاديمي أو اعتماده.",
                 link="/supervisor",
                 title_en="New project awaiting approval ⏳",
-                message_en=f"{current_user.full_name} posted a new project: {db_project.title}. Please review it and approve or reject it.",
+                message_en=f"{current_user.full_name} posted a new project: {db_project.title}. Please review and assign an academic supervisor.",
                 project_id=db_project.id
             )
 
-    return format_project_item(db_project, db)
+    return format_project_item(db_project, db, viewer=current_user)
 
 
 @app.get("/projects/my", response_model=Optional[schemas.ProjectResponse])
@@ -1048,7 +1389,7 @@ def get_my_assigned_project(
         if accepted_app:
             proj = db.query(models.Project).filter(models.Project.id == accepted_app.project_id).first()
             if proj and proj.status in ["approved", "academically_approved"]:
-                return format_project_item(proj, db)
+                return format_project_item(proj, db, viewer=current_user)
 
         # 2. فحص المشاريع التي أنشأها الطالب بنفسه والمعتمدة أكاديمياً
         my_created = db.query(models.Project).filter(
@@ -1056,14 +1397,14 @@ def get_my_assigned_project(
             models.Project.status.in_(["approved", "academically_approved"])
         ).order_by(models.Project.id.desc()).first()
         if my_created:
-            return format_project_item(my_created, db)
+            return format_project_item(my_created, db, viewer=current_user)
 
         return None
 
     # للشركة أو المشرف: أحدث مشروع تم إنشاؤه
     proj = db.query(models.Project).filter(models.Project.created_by == current_user.id).order_by(models.Project.id.desc()).first()
     if proj:
-        return format_project_item(proj, db)
+        return format_project_item(proj, db, viewer=current_user)
     return None
 
 
@@ -1092,8 +1433,8 @@ def get_recommended_projects(
     if not approved_projects:
         return []
 
-    # 2. تنسيق المشاريع لإضافة أعداد المقاعد وأسماء المشرفين والشركات
-    formatted_projects = format_projects(approved_projects, db)
+    # 2. تنسيق المشاريع داخلياً لمحرك الذكاء الاصطناعي مع قراءة ai_analysis دون كشفها في الرد
+    formatted_projects = format_projects(approved_projects, db, viewer=current_user, include_academic=True)
 
     # 3. جلب الملف الشخصي للطالب
     student_profile = (
@@ -1114,6 +1455,7 @@ def get_recommended_projects(
     result = []
     for item in recommendations:
         proj = item["project"]
+        show_academic = can_view_project_academic_data(proj, current_user)
         result.append(
             schemas.ProjectRecommendationResponse(
                 id=proj.id,
@@ -1138,7 +1480,7 @@ def get_recommended_projects(
                 company_name=proj.company_name,
                 supervisor_id=proj.supervisor_id,
                 supervisor_name=getattr(proj, "supervisor_name", None),
-                supervisor_feedback=proj.supervisor_feedback,
+                supervisor_feedback=proj.supervisor_feedback if show_academic else None,
                 match_score=item["match_score"],
                 matched_skills=item["matched_skills"],
                 missing_skills=item["missing_skills"],
@@ -1221,7 +1563,7 @@ def get_projects(
     query = query.order_by(models.Project.id.desc()).offset(offset)
     if limit:
         query = query.limit(limit)
-    return format_projects(query.all(), db)
+    return format_projects(query.all(), db, viewer=current_user)
 
 
 @app.get("/projects/{id}", response_model=schemas.ProjectResponse)
@@ -1238,11 +1580,140 @@ def get_project(
             status_code=status.HTTP_404_NOT_FOUND, 
             detail=f"المشروع برقم {id} غير موجود"
         )
-    return format_project_item(project, db)
+    return format_project_item(project, db, viewer=current_user)
 
 
 # تعديل هذه الحقول على مشروع معتمد يعيده لقيد المراجعة الأكاديمية
 PROJECT_CONTENT_FIELDS = {"title", "description", "required_skills", "category"}
+
+
+def _resolve_and_assign_supervisor(
+    project: models.Project,
+    supervisor_id: Optional[int],
+    actor: models.User,
+    db: Session,
+) -> Optional[Tuple[Optional[int], Optional[int], Optional[str], Optional[str]]]:
+    """تعيين أو تغيير أو إزالة المشرف الأكاديمي للمشروع من قِبل الأدمن النشط حصراً.
+    يُرجع (prev_id, new_id, prev_name, new_name) فقط عند تغيّر الإسناد، وإلا None."""
+    if not is_active_user(actor) or _normalized_role(actor) != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تعيين أو تغيير المشرف الأكاديمي متاح للأدمن النشط فقط"
+        )
+    previous_sup_id = project.supervisor_id
+    prev_sup = db.query(models.User).filter(models.User.id == previous_sup_id).first() if previous_sup_id else None
+    prev_sup_name = prev_sup.full_name if prev_sup else None
+
+    if supervisor_id is None:
+        if previous_sup_id is None:
+            return None
+        project.supervisor_id = None
+        return (previous_sup_id, None, prev_sup_name, None)
+
+    sup = db.query(models.User).filter(models.User.id == supervisor_id).first()
+    if not sup:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشرف المحدد غير موجود"
+        )
+    if not is_valid_supervisor_assignee(sup):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="المستخدم المحدد ليس مشرفاً أكاديمياً نشطاً"
+        )
+    project.supervisor_id = sup.id
+    if sup.id == previous_sup_id:
+        return None
+    return (previous_sup_id, sup.id, prev_sup_name, sup.full_name)
+
+
+def _finalize_supervisor_assignment_effects(
+    db: Session,
+    project: models.Project,
+    actor: models.User,
+    change: Optional[Tuple[Optional[int], Optional[int], Optional[str], Optional[str]]],
+) -> None:
+    """إرسال إشعارات تعيين/تغيير/إزالة المشرف وتسجيل العملية في سجل التدقيق"""
+    if not change or not project:
+        return
+    prev_id, new_id, prev_name, new_name = change
+    if new_id:
+        create_notification(
+            db=db,
+            user_id=new_id,
+            title="تم إسناد مشروع إليك للإشراف الأكاديمي 📌",
+            message=f"قامت الإدارة بإسناد مشروع '{project.title}' إليك للإشراف الأكاديمي والمراجعة.",
+            link="/supervisor",
+            title_en="Project assigned to you for supervision 📌",
+            message_en=f"Administration assigned project '{project.title}' to you for academic supervision.",
+            project_id=project.id,
+            notification_type="academic_supervision",
+        )
+    if prev_id and prev_id != new_id:
+        create_notification(
+            db=db,
+            user_id=prev_id,
+            title="تحديث إسناد الإشراف الأكاديمي 🔄",
+            message=(
+                f"تم نقل الإشراف الأكاديمي لمشروع '{project.title}' إلى مشرف آخر من قِبل الإدارة."
+                if new_id
+                else f"تمت إزالة إسناد الإشراف الأكاديمي عن مشروع '{project.title}' من قِبل الإدارة."
+            ),
+            link="/supervisor",
+            title_en="Supervision assignment updated 🔄",
+            message_en=(
+                f"Administration reassigned project '{project.title}' to another supervisor."
+                if new_id
+                else f"Administration removed your supervision assignment for project '{project.title}'."
+            ),
+            project_id=project.id,
+            notification_type="academic_supervision",
+        )
+    action_name = (
+        "supervisor_removed" if new_id is None
+        else ("supervisor_reassigned" if prev_id else "supervisor_assigned")
+    )
+    record_audit_log(
+        db,
+        actor=actor,
+        action=action_name,
+        target_type="project",
+        target_id=project.id,
+        target_label=project.title,
+        details_before={"supervisor_id": prev_id, "supervisor_name": prev_name},
+        details_after={"supervisor_id": new_id, "supervisor_name": new_name},
+    )
+
+
+@app.put("/projects/{id}/supervisor", response_model=schemas.ProjectResponse)
+@app.put("/api/projects/{id}/supervisor", response_model=schemas.ProjectResponse)
+@app.put("/admin/projects/{id}/supervisor", response_model=schemas.ProjectResponse, include_in_schema=False)
+@app.put("/api/admin/projects/{id}/supervisor", response_model=schemas.ProjectResponse, include_in_schema=False)
+def assign_project_supervisor(
+    id: int,
+    payload: schemas.ProjectSupervisorAssign,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """تعيين أو إعادة تعيين أو إزالة المشرف الأكاديمي لمشروع (متاح للأدمن النشط فقط)"""
+    if not is_active_user(current_user) or _normalized_role(current_user) != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تعيين أو تغيير المشرف الأكاديمي متاح للأدمن النشط فقط"
+        )
+
+    locked_proj = lock_project_for_update(id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {id} غير موجود"
+        )
+
+    sup_change = _resolve_and_assign_supervisor(locked_proj, payload.supervisor_id, current_user, db)
+    db.commit()
+    db.refresh(locked_proj)
+    _finalize_supervisor_assignment_effects(db, locked_proj, current_user, sup_change)
+    return format_project_item(locked_proj, db, viewer=current_user)
 
 
 @app.put("/projects/{id}", response_model=schemas.ProjectResponse)
@@ -1253,7 +1724,7 @@ def update_project(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """تعديل مشروع: المالك يعدّل المحتوى فقط (ProjectOwnerUpdate)، والمشرف/الأدمن يضيف إسناد المشرف والملاحظات"""
+    """تعديل مشروع: المالك يعدّل المحتوى فقط (ProjectOwnerUpdate)، والمشرف المعيَّن يعدّل المقاعد والملاحظات، والأدمن يملك إسناد المشرف"""
     project = db.query(models.Project).filter(models.Project.id == id).first()
     if not project:
         raise HTTPException(
@@ -1262,6 +1733,7 @@ def update_project(
         )
 
     is_owner = project.created_by == current_user.id
+    is_admin = is_active_user(current_user) and _normalized_role(current_user) == "admin"
     is_supervisor_or_admin = supervisor_can_manage(project, current_user)
 
     if not (is_owner or is_supervisor_or_admin):
@@ -1270,23 +1742,32 @@ def update_project(
             detail="ليس لديك الصلاحية لتعديل هذا المشروع، فقط المالك أو المشرف يمكنه ذلك"
         )
 
-    update_data = updated_project.model_dump(exclude_unset=True)
+    raw_update_data = updated_project.model_dump(exclude_unset=True)
+    if "supervisor_id" in raw_update_data and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تعيين أو تغيير المشرف الأكاديمي متاح للأدمن النشط فقط"
+        )
+
+    has_supervisor_assignment = is_admin and ("supervisor_id" in raw_update_data)
+    requested_supervisor_id = raw_update_data.pop("supervisor_id", None) if has_supervisor_assignment else None
+
     if not is_supervisor_or_admin:
         # المالك يُقيَّد بمخطط المالك: أي حقل خاص بالمشرف أو المقاعد يُرفض
-        if "max_members" in update_data or "seats" in update_data:
+        if "max_members" in raw_update_data or "seats" in raw_update_data:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="تحديد عدد المقاعد مخصص للمشرف الأكاديمي فقط"
             )
         try:
-            update_data = schemas.ProjectOwnerUpdate(**update_data).model_dump(exclude_unset=True)
+            raw_update_data = schemas.ProjectOwnerUpdate(**raw_update_data).model_dump(exclude_unset=True)
         except ValidationError as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=[{"loc": list(err["loc"]), "msg": err["msg"]} for err in e.errors()]
             )
 
-    update_data = {k: v for k, v in update_data.items() if v is not None}
+    update_data = {k: v for k, v in raw_update_data.items() if v is not None}
 
     if "seats" in update_data and "max_members" not in update_data:
         update_data["max_members"] = update_data.pop("seats")
@@ -1312,6 +1793,7 @@ def update_project(
     project = locked_proj
 
     is_owner = project.created_by == current_user.id
+    is_admin = is_active_user(current_user) and _normalized_role(current_user) == "admin"
     is_supervisor_or_admin = supervisor_can_manage(project, current_user)
     if not (is_owner or is_supervisor_or_admin):
         raise HTTPException(
@@ -1323,6 +1805,11 @@ def update_project(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="تحديد عدد المقاعد مخصص للمشرف الأكاديمي فقط"
         )
+    if has_supervisor_assignment and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تعيين أو تغيير المشرف الأكاديمي متاح للأدمن النشط فقط"
+        )
 
     if "max_members" in update_data:
         current_members = get_project_accepted_members(project.id, db)
@@ -1332,13 +1819,9 @@ def update_project(
                 detail=f"لا يمكن تقليل عدد المقاعد إلى أقل من عدد الطلاب المقبولين حالياً ({current_members})"
             )
 
-    if "supervisor_id" in update_data:
-        sup = db.query(models.User).filter(models.User.id == update_data["supervisor_id"]).first()
-        if not sup or (sup.role or "").lower() not in ("supervisor", "admin"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="المشرف المحدد غير موجود أو ليس مشرفاً أكاديمياً"
-            )
+    sup_change = None
+    if has_supervisor_assignment:
+        sup_change = _resolve_and_assign_supervisor(project, requested_supervisor_id, current_user, db)
 
     content_changed = any(
         key in PROJECT_CONTENT_FIELDS and getattr(project, key) != value
@@ -1367,7 +1850,8 @@ def update_project(
 
     db.commit()
     db.refresh(project)
-    return format_project_item(project, db)
+    _finalize_supervisor_assignment_effects(db, project, current_user, sup_change)
+    return format_project_item(project, db, viewer=current_user)
 
 
 @app.put("/projects/{id}/seats", response_model=schemas.ProjectResponse)
@@ -1417,7 +1901,7 @@ def update_project_seats(
     project.max_members = seats_in.seats
     db.commit()
     db.refresh(project)
-    return format_project_item(project, db)
+    return format_project_item(project, db, viewer=current_user)
 
 
 @app.put("/projects/{project_id}/status", response_model=schemas.ProjectResponse)
@@ -1430,7 +1914,7 @@ def update_project_status(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """اعتماد أو رفض مشروع بواسطة المشرف الأكاديمي أو الأدمن فقط، مع منع تكرار القرار وحفظ التاريخ والسبب"""
+    """اعتماد أو رفض مشروع بواسطة المشرف الأكاديمي المعيَّن أو الأدمن فقط، مع قفل الصف ومنع تكرار القرار وعدم كتابة الأدمن كمشرف"""
     project = db.query(models.Project).filter(models.Project.id == project_id).first()
     if not project:
         raise HTTPException(
@@ -1456,6 +1940,21 @@ def update_project_status(
             detail="يرجى تحديد قرار صالح للمشروع: approved أو rejected"
         )
 
+    # قفل صف المشروع وتحديث الهوية قبل فحص الحالة والمقاعد لمنع تضارب القرارات المتزامن
+    locked_proj = lock_project_for_update(project_id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"المشروع برقم {project_id} غير موجود"
+        )
+    project = locked_proj
+
+    if user_role not in ("supervisor", "admin") or not supervisor_can_manage(project, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لتعديل حالة هذا المشروع، فقط المشرف الأكاديمي أو الأدمن يمكنه ذلك"
+        )
+
     # منع تكرار الاعتماد أو الرفض من خلال Backend API
     if project.status == "approved":
         raise HTTPException(
@@ -1468,9 +1967,16 @@ def update_project_status(
             detail="المشروع مرفوض بالفعل ولا يمكن تغيير حالته مجدداً"
         )
 
+    if new_status == "approved" and status_update and status_update.seats:
+        current_members = get_project_accepted_members(project.id, db)
+        if status_update.seats < current_members:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"لا يمكن تقليل عدد المقاعد إلى أقل من عدد الطلاب المقبولين حالياً ({current_members})"
+            )
+
     previous_status = project.status
     project.status = new_status
-    project.supervisor_id = current_user.id
     now_ts = sa_func.now()
     project.decided_at = now_ts
 
@@ -1487,7 +1993,19 @@ def update_project_status(
     db.commit()
     db.refresh(project)
 
-    # إشعار مالك المشروع بقرار المشرف
+    if new_status != previous_status:
+        record_audit_log(
+            db,
+            actor=current_user,
+            action="project_status_updated",
+            target_type="project",
+            target_id=project.id,
+            target_label=project.title,
+            details_before={"status": previous_status},
+            details_after={"status": new_status, "max_members": project.max_members},
+        )
+
+    # إشعار مالك المشروع بقرار المشرف/الإدارة
     if new_status != previous_status and project.created_by and project.created_by != current_user.id:
         status_titles = {
             "approved": "تم اعتماد مشروعك ✅",
@@ -1499,17 +2017,19 @@ def update_project_status(
         }
         feedback_note = f" ملاحظات المشرف: {project.supervisor_feedback}" if project.supervisor_feedback else ""
         feedback_note_en = f" Supervisor feedback: {project.supervisor_feedback}" if project.supervisor_feedback else ""
+        actor_label_ar = "إدارة المنصة" if user_role == "admin" else "المشرف الأكاديمي"
+        actor_label_en = "Platform administrator" if user_role == "admin" else "Academic supervisor"
         create_notification(
             db=db,
             user_id=project.created_by,
             title=status_titles[new_status],
-            message=f"قام المشرف الأكاديمي {current_user.full_name} بتحديث حالة مشروع: {project.title}.{feedback_note}",
+            message=f"قام {actor_label_ar} {current_user.full_name} بتحديث حالة مشروع: {project.title}.{feedback_note}",
             link=home_link(project.created_by, db),
             title_en=status_titles_en[new_status],
-            message_en=f"Academic supervisor {current_user.full_name} updated the status of project: {project.title}.{feedback_note_en}",
+            message_en=f"{actor_label_en} {current_user.full_name} updated the status of project: {project.title}.{feedback_note_en}",
             project_id=project.id
         )
-    return format_project_item(project, db)
+    return format_project_item(project, db, viewer=current_user)
 
 
 @app.delete("/projects/{id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1582,6 +2102,12 @@ def delete_project(
             f"AUDIT TRAIL: Project ID={id} ('{project.title}') permanently deleted by "
             f"user ID={current_user.id} ({current_user.email}, role={current_user.role})"
         )
+        deleted_snapshot = {
+            "title": project.title,
+            "status": project.status,
+            "supervisor_id": project.supervisor_id,
+            "created_by": project.created_by,
+        }
 
         # الحذف المتسلسل (Cascading Deletion) الآمن داخل معاملة ذرية تمنع أي تعارض قيود خارجية
         db.query(models.Notification).filter(
@@ -1592,6 +2118,17 @@ def delete_project(
         db.query(models.Favorite).filter(models.Favorite.project_id == id).delete(synchronize_session=False)
         db.query(models.Application).filter(models.Application.project_id == id).delete(synchronize_session=False)
         db.delete(project)
+        record_audit_log(
+            db,
+            actor=current_user,
+            action="project_deleted",
+            target_type="project",
+            target_id=id,
+            target_label=project.title,
+            details_before=deleted_snapshot,
+            details_after=None,
+            commit=False,
+        )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -1714,7 +2251,7 @@ def apply_to_project(
             detail="التقديم على المشاريع متاح للطلاب فقط"
         )
 
-    project = db.query(models.Project).filter(models.Project.id == application.project_id).first()
+    project = lock_project_for_update(application.project_id, db)
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1734,7 +2271,7 @@ def apply_to_project(
             detail="لا يمكنك التقديم على مشروع قمت بإنشائه"
         )
 
-    # التحقق من توفر مقاعد شاغرة في المشروع
+    # التحقق من توفر مقاعد شاغرة في المشروع تحت قفل الصف
     accepted_count = get_project_accepted_members(project.id, db)
     max_cap = project.max_members or 4
     if accepted_count >= max_cap:
@@ -1771,7 +2308,7 @@ def apply_to_project(
         )
     db.refresh(new_app)
 
-    # توليد إشعار فوري للمشرف الأكاديمي فقط (لا إشعار للشركة)
+    # توليد إشعار فوري للمشرف الأكاديمي المعيَّن فقط (أو الإدارة إذا لم يُعيَّن مشرف بعد؛ لا إشعار للشركة أو لمشرفين غير معنيين)
     if project.supervisor_id:
         create_notification(
             db=db,
@@ -1781,19 +2318,23 @@ def apply_to_project(
             link="/supervisor",
             title_en="New project application 📋",
             message_en=f"Student {current_user.full_name} applied to project: {project.title}",
-            project_id=project.id
+            project_id=project.id,
+            notification_type="student_application",
+            related_application_id=new_app.id,
         )
     else:
-        for sup in db.query(models.User).filter(models.User.role.in_(["supervisor", "admin"])).all():
+        for adm in db.query(models.User).filter(models.User.role == "admin", models.User.is_active.isnot(False)).all():
             create_notification(
                 db=db,
-                user_id=sup.id,
+                user_id=adm.id,
                 title="طلب انضمام جديد بانتظار المراجعة 📋",
                 message=f"قام الطالب {current_user.full_name} بتقديم طلب انضمام لمشروع: {project.title}",
                 link="/supervisor",
                 title_en="New application awaiting review 📋",
                 message_en=f"Student {current_user.full_name} applied to project: {project.title}",
-                project_id=project.id
+                project_id=project.id,
+                notification_type="student_application",
+                related_application_id=new_app.id,
             )
 
     return format_application_item(new_app, db)
@@ -1802,28 +2343,49 @@ def apply_to_project(
 @app.get("/applications/", response_model=List[schemas.ApplicationResponse])
 @app.get("/api/applications/", response_model=List[schemas.ApplicationResponse])
 def get_all_applications(
+    response: Response = None,
+    limit: Optional[int] = Query(None, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """جلب الطلبات حسب الصلاحية: المشرف والأدمن يريان كل الطلبات، الطالب يرى طلباته الخاصة فقط.
-    الشركات لا تملك أي صلاحية للاطلاع على طلبات الطلاب لحماية خصوصيتهم."""
-    user_role = (current_user.role or "").lower()
+    """جلب الطلبات حسب الصلاحية مع دعم التقسيم المتوافق: الأدمن يرى الكل، المشرف مشاريعه المسندة فقط، الطالب طلباته، والشركات محظورة."""
+    user_role = _normalized_role(current_user)
 
-    if user_role in ["supervisor", "admin"]:
-        apps = db.query(models.Application).order_by(models.Application.id.desc()).all()
+    if user_role == "admin":
+        query = db.query(models.Application).order_by(models.Application.id.desc())
+    elif user_role == "supervisor":
+        query = (
+            db.query(models.Application)
+            .join(models.Project, models.Application.project_id == models.Project.id)
+            .filter(models.Project.supervisor_id == current_user.id)
+            .order_by(models.Application.id.desc())
+        )
     elif user_role in COMPANY_ROLES:
         # لا تظهر طلبات الطلاب للشركة
+        if response is not None:
+            response.headers["X-Total-Count"] = "0"
         return []
     else:
-        apps = db.query(models.Application).filter(models.Application.student_id == current_user.id).order_by(models.Application.id.desc()).all()
+        query = db.query(models.Application).filter(models.Application.student_id == current_user.id).order_by(models.Application.id.desc())
 
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.count())
+    off = offset if isinstance(offset, int) else 0
+    query = query.offset(off)
+    if isinstance(limit, int):
+        query = query.limit(limit)
+    apps = query.all()
     return [format_application_item(a, db) for a in apps]
 
 
 @app.get("/projects/{project_id}/applications", response_model=List[schemas.ApplicationResponse])
 @app.get("/api/projects/{project_id}/applications", response_model=List[schemas.ApplicationResponse])
 def get_project_applications(
-    project_id: int, 
+    project_id: int,
+    response: Response = None,
+    limit: Optional[int] = Query(None, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -1845,17 +2407,26 @@ def get_project_applications(
     is_supervisor_or_admin = supervisor_can_manage(project, current_user)
     if not is_supervisor_or_admin:
         if user_role == "student":
-            apps = db.query(models.Application).filter(
+            apps_q = db.query(models.Application).filter(
                 models.Application.project_id == project_id,
                 models.Application.student_id == current_user.id
-            ).all()
-            return [format_application_item(a, db) for a in apps]
+            )
+            if response is not None:
+                response.headers["X-Total-Count"] = str(apps_q.count())
+            return [format_application_item(a, db) for a in apps_q.all()]
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, 
             detail="ليس لديك الصلاحية لعرض طلبات هذا المشروع"
         )
 
-    apps = db.query(models.Application).filter(models.Application.project_id == project_id).order_by(models.Application.id.desc()).all()
+    apps_q = db.query(models.Application).filter(models.Application.project_id == project_id).order_by(models.Application.id.desc())
+    if response is not None:
+        response.headers["X-Total-Count"] = str(apps_q.count())
+    off = offset if isinstance(offset, int) else 0
+    apps_q = apps_q.offset(off)
+    if isinstance(limit, int):
+        apps_q = apps_q.limit(limit)
+    apps = apps_q.all()
     return [format_application_item(a, db) for a in apps]
 
 
@@ -2016,11 +2587,19 @@ def update_application_status(
     application.status = new_status
     if feedback_text:
         application.feedback = feedback_text
-    # المشرف الذي يعتمد أول طالب يصبح المشرف المسند للمشروع (باستخدام supervisor_id المحدَّث بعد القفل)
-    if new_status == "academically_approved" and not project.supervisor_id:
-        project.supervisor_id = current_user.id
     db.commit()
     db.refresh(application)
+
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="application_status_updated",
+        target_type="application",
+        target_id=application.id,
+        target_label=f"project#{application.project_id}:student#{application.student_id}",
+        details_before={"status": current_status},
+        details_after={"status": new_status, "project_id": application.project_id},
+    )
 
     student = db.query(models.User).filter(models.User.id == application.student_id).first()
     student_name = student.full_name if student else ""
@@ -2058,19 +2637,22 @@ def update_application_status(
 # مسارات الرسائل والشات التفاعلي (Project Messages)
 # ==========================================
 
-def is_project_student_member(project: models.Project, user: models.User, db: Session) -> bool:
+def is_project_student_member(project: Optional[models.Project], user: Optional[models.User], db: Session) -> bool:
     """التحقق مما إذا كان الطالب عضواً معتمداً في فريق المشروع"""
-    role = (user.role or "").lower()
-    if role != "student":
+    if project is None or not is_active_user(user) or db is None:
+        return False
+    if _normalized_role(user) != "student":
         return False
     if project.created_by == user.id:
         return True
     return is_approved_member(project.id, user.id, db)
 
 
-def check_channel_access(project: models.Project, conversation_type: str, user: models.User, db: Session) -> bool:
+def check_channel_access(project: Optional[models.Project], conversation_type: str, user: Optional[models.User], db: Session) -> bool:
     """التحقق الصارم من صلاحيات الوصول لقناة المحادثة المحددة"""
-    role = (user.role or "").lower()
+    if project is None or not is_active_user(user):
+        return False
+    role = _normalized_role(user)
     conv = (conversation_type or "company_student").lower()
 
     if role == "admin":
@@ -2079,33 +2661,49 @@ def check_channel_access(project: models.Project, conversation_type: str, user: 
     # 1. قناة الإشراف والمتابعة الأكاديمية (supervisor_student)
     if conv in ("supervisor_student", "supervisor"):
         # الشركات محظورة تماماً ومطلقاً من الوصول لهذه القناة
-        if role in ("company", "partner", "business"):
+        if role in COMPANY_ROLES:
             return False
         if role == "supervisor":
-            return bool(project.supervisor_id and project.supervisor_id == user.id)
+            return is_assigned_supervisor(project, user)
         if role == "student":
             return is_project_student_member(project, user, db)
         return False
 
     # 2. قناة نقاش الشركة والطلاب الفني (company_student)
-    if role in ("company", "partner", "business"):
+    if role in COMPANY_ROLES:
         return project.created_by == user.id
     if role == "supervisor":
-        return bool(project.supervisor_id and project.supervisor_id == user.id)
+        return is_assigned_supervisor(project, user)
     if role == "student":
         return is_project_student_member(project, user, db)
     return False
 
 
-def check_project_access(project: models.Project, user: models.User, db: Session) -> bool:
+def check_project_access(project: Optional[models.Project], user: Optional[models.User], db: Session) -> bool:
     """الوصول العام لشات المشروع"""
-    if (user.role or "").lower() == "admin":
+    if project is None or not is_active_user(user):
+        return False
+    if _normalized_role(user) == "admin":
         return True
     if project.created_by == user.id:
         return True
-    if project.supervisor_id and project.supervisor_id == user.id:
+    if is_assigned_supervisor(project, user):
         return True
     return is_approved_member(project.id, user.id, db)
+
+
+def _canonical_channel_type(raw_channel: Optional[str]) -> str:
+    raw = (raw_channel or "company_student").strip().lower()
+    if not raw:
+        return "company_student"
+    if raw in ("supervisor", "supervisor_student"):
+        return "supervisor_student"
+    if raw == "company_student":
+        return "company_student"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="نوع قناة المحادثة غير صالح"
+    )
 
 
 @app.post("/projects/{project_id}/messages", response_model=schemas.MessageResponse, status_code=status.HTTP_201_CREATED)
@@ -2117,19 +2715,14 @@ def create_project_message(
     current_user: models.User = Depends(get_current_user)
 ):
     """إرسال رسالة جديدة في شات المشروع مع حماية الخصوصية وفصل القنوات"""
+    conv_type = _canonical_channel_type(msg_in.conversation_type)
+
     project = db.query(models.Project).filter(models.Project.id == project_id).first()
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"المشروع برقم {project_id} غير موجود"
         )
-
-    # تحديد وتوحيد نوع القناة
-    conv_type = (msg_in.conversation_type or "company_student").strip().lower()
-    if conv_type in ("supervisor", "supervisor_student"):
-        conv_type = "supervisor_student"
-    else:
-        conv_type = "company_student"
 
     if not check_channel_access(project, conv_type, current_user, db):
         if conv_type == "supervisor_student" and (current_user.role or "").lower() in ("company", "partner", "business"):
@@ -2150,7 +2743,12 @@ def create_project_message(
         )
 
     recipient_id = msg_in.recipient_id
-    if recipient_id:
+    if recipient_id is not None:
+        if recipient_id <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="المستلم المحدد غير موجود"
+            )
         if recipient_id == current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2181,7 +2779,7 @@ def create_project_message(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="ليس لديك الصلاحية للدخول أو المشاركة في قناة هذه المحادثة"
         )
-    if recipient_id and not check_channel_access(project, conv_type, recipient_user, db):
+    if recipient_id is not None and not check_channel_access(project, conv_type, recipient_user, db):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="المستلم المحدد ليس مصرحاً له بالمشاركة في هذه القناة"
@@ -2210,11 +2808,9 @@ def create_project_message(
         approved_students.add(project.created_by)
 
     if conv_type == "supervisor_student":
-        # في قناة الإشراف: المشرف والطلاب المعنيون فقط (الشركة مستبعدة تماماً)
-        if recipient_id:
+        # في قناة الإشراف: المستلم المحدد فقط في الرسائل الخاصة، أو المشرف والطلاب في الرسائل العامة (الشركة مستبعدة تماماً)
+        if recipient_id is not None:
             notify_user_ids.add(recipient_id)
-            if current_user.id != project.supervisor_id and project.supervisor_id:
-                notify_user_ids.add(project.supervisor_id)
         else:
             if project.supervisor_id:
                 notify_user_ids.add(project.supervisor_id)
@@ -2230,11 +2826,12 @@ def create_project_message(
                 link=home_link(u_id, db),
                 title_en="New academic supervision message",
                 message_en=f"{current_user.full_name} sent a message in supervision for {project.title}: '{text_content[:60]}'",
-                project_id=project.id
+                project_id=project.id,
+                notification_type="academic_supervision",
             )
     else:
         # قناة الشركة والطلاب: إشعار المستلم المحدد فقط في الرسائل الخاصة، أو إشعار الفريق في الرسائل العامة
-        if recipient_id:
+        if recipient_id is not None:
             notify_user_ids.add(recipient_id)
         else:
             if project.created_by:
@@ -2273,24 +2870,23 @@ def create_project_message(
 @app.get("/api/projects/{project_id}/messages", response_model=List[schemas.MessageResponse])
 def get_project_messages(
     project_id: int,
+    response: Response = None,
     conversation_type: str = Query("company_student"),
     student_id: Optional[int] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """جلب سجل رسائل قناة محددة بالترتيب الزمني مع الحماية الصارمة من تسريب البيانات والرسائل الخاصة"""
+    """جلب سجل رسائل قناة محددة بالترتيب الزمني مع الحماية الصارمة من تسريب البيانات والرسائل الخاصة ودعم التقسيم"""
+    conv_type = _canonical_channel_type(conversation_type)
+
     project = db.query(models.Project).filter(models.Project.id == project_id).first()
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"المشروع برقم {project_id} غير موجود"
         )
-
-    conv_type = (conversation_type or "company_student").strip().lower()
-    if conv_type in ("supervisor", "supervisor_student"):
-        conv_type = "supervisor_student"
-    else:
-        conv_type = "company_student"
 
     if not check_channel_access(project, conv_type, current_user, db):
         if conv_type == "supervisor_student" and (current_user.role or "").lower() in ("company", "partner", "business"):
@@ -2304,12 +2900,12 @@ def get_project_messages(
         )
 
     query = db.query(models.Message).filter(models.Message.project_id == project_id)
-    role = (current_user.role or "").lower()
+    role = _normalized_role(current_user)
     is_admin = role == "admin"
-    is_supervisor = role == "supervisor" and bool(project.supervisor_id and project.supervisor_id == current_user.id)
+    is_supervisor = is_assigned_supervisor(project, current_user)
 
     if conv_type == "supervisor_student":
-        query = query.filter(models.Message.conversation_type == "supervisor_student")
+        query = query.filter(models.Message.conversation_type.in_(["supervisor_student", "supervisor"]))
         if role == "student":
             query = query.filter(
                 (models.Message.recipient_id == None) |
@@ -2350,7 +2946,13 @@ def get_project_messages(
                 (models.Message.sender_id == student_id)
             )
 
-    messages = query.order_by(models.Message.created_at.asc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.count())
+    off = offset if isinstance(offset, int) else 0
+    query = query.order_by(models.Message.created_at.asc(), models.Message.id.asc()).offset(off)
+    if isinstance(limit, int):
+        query = query.limit(limit)
+    messages = query.all()
 
     results = []
     for m in messages:
@@ -2389,10 +2991,10 @@ def delete_project_message(
             detail="الرسالة غير موجودة في هذا المشروع"
         )
 
-    user_role = (current_user.role or "").lower()
+    user_role = _normalized_role(current_user)
     is_author = msg.sender_id == current_user.id
     is_admin = user_role == "admin"
-    is_supervisor = user_role == "supervisor" and bool(msg.project and msg.project.supervisor_id == current_user.id)
+    is_supervisor = is_assigned_supervisor(msg.project, current_user)
 
     if not (is_author or is_admin or is_supervisor):
         raise HTTPException(
@@ -2536,28 +3138,36 @@ def delete_notification(
 REPORT_MAX_BYTES = 10 * 1024 * 1024
 
 
-def can_review_report(project: Optional[models.Project], user: models.User) -> bool:
-    """مراجعة التقرير: الأدمن، المشرف المسند للمشروع، أو الشركة المالكة للمشروع (لا يُسمح للطلاب بمراجعة التقارير)"""
-    role = (user.role or "").lower()
+def can_review_report(project: Optional[models.Project], user: Optional[models.User]) -> bool:
+    """تقييم ومراجعة التقرير: الأدمن النشط، المشرف المعيَّن للمشروع، أو الشركة المالكة للمشروع (الطلاب ممنوعون من التقييم)"""
+    if project is None or not is_active_user(user):
+        return False
+    role = _normalized_role(user)
     if role == "admin":
         return True
-    if not project:
-        return False
     if role == "supervisor":
-        return bool(project.supervisor_id and project.supervisor_id == user.id)
+        return is_assigned_supervisor(project, user)
     if role in COMPANY_ROLES:
         return project.created_by == user.id
     return False
 
 
-def can_view_report(report: models.Report, project: Optional[models.Project], user: models.User, db: Session) -> bool:
-    role = (user.role or "").lower()
-    # ملاحظة سياسات: يُسمح للمشرف الأكاديمي حالياً بمراجعة جميع التقارير حتى تأكيد سياسة التقييد بالمشرف المسند
-    if role in ("supervisor", "admin") or report.student_id == user.id:
+def can_view_report(report: Optional[models.Report], project: Optional[models.Project], user: Optional[models.User], db: Session) -> bool:
+    """عرض التقرير وتنزيل مرفقه: الأدمن النشط، المشرف المعيَّن للمشروع فقط، مالك المشروع، أو صاحب التقرير/عضو فريقه"""
+    if report is None or project is None or not is_active_user(user):
+        return False
+    if report.project_id != project.id:
+        return False
+    role = _normalized_role(user)
+    if role == "admin":
         return True
-    if project and project.created_by == user.id:
+    if role == "supervisor":
+        return is_assigned_supervisor(project, user)
+    if role in COMPANY_ROLES:
+        return project.created_by == user.id
+    if report.student_id == user.id:
         return True
-    return role == "student" and is_approved_member(report.project_id, user.id, db)
+    return is_project_student_member(project, user, db)
 
 
 def format_report_item(r: models.Report, db: Session, viewer: Optional[models.User] = None):
@@ -2566,23 +3176,43 @@ def format_report_item(r: models.Report, db: Session, viewer: Optional[models.Us
         return None
     st = db.query(models.User).filter(models.User.id == r.student_id).first()
     pj = db.query(models.Project).filter(models.Project.id == r.project_id).first()
-    r.student_name = st.full_name if st else f"#{r.student_id}"
-    r.project_title = pj.title if pj else f"#{r.project_id}"
-    r.has_file = bool(r.file_key)
-    r.can_review = bool(viewer) and can_review_report(pj, viewer)
-    return r
+    safe_file_url = (
+        r.file_url.strip()
+        if isinstance(r.file_url, str) and r.file_url.strip().lower().startswith(("http://", "https://"))
+        else None
+    )
+    return schemas.ReportResponse(
+        id=r.id,
+        project_id=r.project_id,
+        student_id=r.student_id,
+        student_name=st.full_name if st else f"#{r.student_id}",
+        project_title=pj.title if pj else f"#{r.project_id}",
+        title=r.title,
+        description=r.description,
+        file_url=safe_file_url,
+        has_file=bool(r.file_key),
+        can_review=bool(viewer) and can_review_report(pj, viewer),
+        status=r.status or "pending",
+        supervisor_feedback=r.supervisor_feedback,
+        grade=r.grade,
+        deadline_date=r.deadline_date,
+        created_at=r.created_at,
+    )
 
 
 @app.get("/reports/", response_model=List[schemas.ReportResponse])
 @app.get("/api/reports/", response_model=List[schemas.ReportResponse])
 def get_reports(
+    response: Response = None,
     project_id: Optional[int] = None,
     student_id: Optional[int] = None,
     status: Optional[str] = None,
+    limit: Optional[int] = Query(None, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """جلب التقارير المسموح للمستخدم برؤيتها مع الفلترة بحسب المشروع أو الطالب أو الحالة"""
+    """جلب التقارير المسموح للمستخدم برؤيتها مع الفلترة والتقسيم المتوافق"""
     user_role = (current_user.role or "").lower()
     query = db.query(models.Report)
 
@@ -2605,6 +3235,14 @@ def get_reports(
             (models.Report.student_id == current_user.id) |
             (models.Report.project_id.in_(all_stu_proj_ids))
         )
+    elif user_role == "supervisor":
+        assigned_project_ids = [
+            p[0]
+            for p in db.query(models.Project.id)
+            .filter(models.Project.supervisor_id == current_user.id)
+            .all()
+        ]
+        query = query.filter(models.Report.project_id.in_(assigned_project_ids))
     elif user_role in COMPANY_ROLES:
         company_projects = db.query(models.Project.id).filter(models.Project.created_by == current_user.id).all()
         p_ids = [p[0] for p in company_projects]
@@ -2617,7 +3255,13 @@ def get_reports(
     if status:
         query = query.filter(models.Report.status == status.strip().lower())
 
-    reports = query.order_by(models.Report.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.count())
+    off = offset if isinstance(offset, int) else 0
+    query = query.order_by(models.Report.id.desc()).offset(off)
+    if isinstance(limit, int):
+        query = query.limit(limit)
+    reports = query.all()
     return [format_report_item(r, db, current_user) for r in reports]
 
 
@@ -2775,12 +3419,9 @@ def update_report_status(
             detail="التقرير المطلوب غير موجود"
         )
 
-    # المراجعة لمالك المشروع أو المشرف المسند إليه أو الأدمن فقط
+    # المراجعة لمالك المشروع أو المشرف المسند إليه أو الأدمن فقط عبر الدالة المركزية
     project = db.query(models.Project).filter(models.Project.id == report.project_id).first()
-    is_admin = (current_user.role or "").lower() == "admin"
-    is_owner = bool(project) and project.created_by == current_user.id
-    is_assigned_supervisor = bool(project) and project.supervisor_id == current_user.id
-    if not (is_admin or is_owner or is_assigned_supervisor):
+    if not can_review_report(project, current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="ليس لديك الصلاحية لمراجعة هذا التقرير، فقط مالك المشروع أو مشرفه أو الأدمن"
@@ -2793,6 +3434,33 @@ def update_report_status(
             detail="حالة التقرير غير صالحة. الحالات المسموحة: approved, needs_changes, pending, rejected"
         )
 
+    # قفل المشروع ثم التقرير لمنع التعارض المتزامن والحفاظ على ترتيب القفل الثابت
+    locked_proj = lock_project_for_update(report.project_id, db)
+    if not locked_proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشروع المرتبط بهذا التقرير غير موجود"
+        )
+    if not can_review_report(locked_proj, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ليس لديك الصلاحية لمراجعة هذا التقرير، فقط مالك المشروع أو مشرفه أو الأدمن"
+        )
+    locked_report = (
+        db.query(models.Report)
+        .filter(models.Report.id == id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_report:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="التقرير المطلوب غير موجود"
+        )
+    report = locked_report
+
+    prev_report_status = report.status
     report.status = st
     if status_update.supervisor_feedback is not None:
         report.supervisor_feedback = status_update.supervisor_feedback.strip()
@@ -2801,6 +3469,17 @@ def update_report_status(
 
     db.commit()
     db.refresh(report)
+
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="report_status_updated",
+        target_type="report",
+        target_id=report.id,
+        target_label=report.title,
+        details_before={"status": prev_report_status},
+        details_after={"status": st, "grade": report.grade},
+    )
 
     status_titles = {
         "approved": "تم اعتماد تقريرك الأكاديمي بنجاح! 🎉",
@@ -2836,19 +3515,87 @@ def get_platform_analytics(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_role(["supervisor", "admin"]))
 ):
-    """حساب وإرجاع إحصائيات المنصة الحية مباشرة من قاعدة البيانات للمشرفين والإدارة فقط"""
-    total_projects = db.query(models.Project).count()
-    approved_projects = db.query(models.Project).filter(models.Project.status == "approved").count()
-    pending_projects = db.query(models.Project).filter(models.Project.status == "pending").count()
-    total_students = db.query(models.User).filter(models.User.role == "student").count()
-    total_companies = db.query(models.User).filter(models.User.role.in_(["company", "partner", "business"])).count()
-    total_supervisors = db.query(models.User).filter(models.User.role == "supervisor").count()
-    total_applications = db.query(models.Application).count()
-    total_reports = db.query(models.Report).count()
-    pending_reports = db.query(models.Report).filter(models.Report.status == "pending").count()
-    approved_reports = db.query(models.Report).filter(models.Report.status == "approved").count()
-
-    projects = db.query(models.Project.required_skills).all()
+    """حساب وإرجاع إحصائيات المنصة الحية للأدمن، ومحصورة في المشاريع المسندة للمشرف الأكاديمي"""
+    viewer_role = _normalized_role(current_user)
+    if viewer_role == "admin":
+        total_projects = db.query(models.Project).count()
+        approved_projects = db.query(models.Project).filter(models.Project.status == "approved").count()
+        pending_projects = db.query(models.Project).filter(models.Project.status == "pending").count()
+        rejected_projects = db.query(models.Project).filter(models.Project.status == "rejected").count()
+        unassigned_projects = db.query(models.Project).filter(models.Project.supervisor_id.is_(None)).count()
+        total_students = db.query(models.User).filter(models.User.role == "student").count()
+        total_companies = db.query(models.User).filter(models.User.role.in_(list(COMPANY_ROLES))).count()
+        total_supervisors = db.query(models.User).filter(models.User.role == "supervisor").count()
+        total_admins = db.query(models.User).filter(models.User.role == "admin").count()
+        inactive_users = db.query(models.User).filter(models.User.is_active.is_(False)).count()
+        total_applications = db.query(models.Application).count()
+        pending_applications = db.query(models.Application).filter(
+            models.Application.status.in_(["applied", "pending", "company_accepted", "pending_academic_approval"])
+        ).count()
+        academically_approved_applications = db.query(models.Application).filter(
+            models.Application.status.in_(["accepted", "academically_approved"])
+        ).count()
+        rejected_applications = db.query(models.Application).filter(models.Application.status == "rejected").count()
+        total_reports = db.query(models.Report).count()
+        pending_reports = db.query(models.Report).filter(models.Report.status == "pending").count()
+        approved_reports = db.query(models.Report).filter(models.Report.status == "approved").count()
+        needs_changes_reports = db.query(models.Report).filter(models.Report.status == "needs_changes").count()
+        rejected_reports = db.query(models.Report).filter(models.Report.status == "rejected").count()
+        projects = db.query(models.Project.required_skills).all()
+        recent_audit_logs = (
+            db.query(models.AuditLog)
+            .order_by(models.AuditLog.created_at.desc(), models.AuditLog.id.desc())
+            .limit(8)
+            .all()
+        )
+    else:
+        assigned_proj_query = db.query(models.Project).filter(models.Project.supervisor_id == current_user.id)
+        assigned_proj_ids = [row[0] for row in db.query(models.Project.id).filter(models.Project.supervisor_id == current_user.id).all()]
+        total_projects = assigned_proj_query.count()
+        approved_projects = assigned_proj_query.filter(models.Project.status == "approved").count()
+        pending_projects = assigned_proj_query.filter(models.Project.status == "pending").count()
+        rejected_projects = assigned_proj_query.filter(models.Project.status == "rejected").count()
+        unassigned_projects = 0
+        supervised_student_ids = get_supervised_student_ids(current_user.id, db)
+        total_students = (
+            db.query(models.User).filter(models.User.id.in_(supervised_student_ids), models.User.role == "student").count()
+            if supervised_student_ids else 0
+        )
+        assigned_creator_ids = {
+            row[0]
+            for row in db.query(models.Project.created_by)
+            .filter(models.Project.supervisor_id == current_user.id, models.Project.created_by.isnot(None))
+            .all()
+            if row[0] is not None
+        }
+        total_companies = (
+            db.query(models.User).filter(models.User.id.in_(assigned_creator_ids), models.User.role.in_(list(COMPANY_ROLES))).count()
+            if assigned_creator_ids else 0
+        )
+        total_supervisors = 1
+        total_admins = 0
+        inactive_users = 0
+        apps_query = db.query(models.Application).filter(models.Application.project_id.in_(assigned_proj_ids)) if assigned_proj_ids else None
+        total_applications = apps_query.count() if apps_query is not None else 0
+        pending_applications = (
+            apps_query.filter(
+                models.Application.status.in_(["applied", "pending", "company_accepted", "pending_academic_approval"])
+            ).count()
+            if apps_query is not None else 0
+        )
+        academically_approved_applications = (
+            apps_query.filter(models.Application.status.in_(["accepted", "academically_approved"])).count()
+            if apps_query is not None else 0
+        )
+        rejected_applications = apps_query.filter(models.Application.status == "rejected").count() if apps_query is not None else 0
+        reports_query = db.query(models.Report).filter(models.Report.project_id.in_(assigned_proj_ids)) if assigned_proj_ids else None
+        total_reports = reports_query.count() if reports_query is not None else 0
+        pending_reports = reports_query.filter(models.Report.status == "pending").count() if reports_query is not None else 0
+        approved_reports = reports_query.filter(models.Report.status == "approved").count() if reports_query is not None else 0
+        needs_changes_reports = reports_query.filter(models.Report.status == "needs_changes").count() if reports_query is not None else 0
+        rejected_reports = reports_query.filter(models.Report.status == "rejected").count() if reports_query is not None else 0
+        projects = db.query(models.Project.required_skills).filter(models.Project.supervisor_id == current_user.id).all()
+        recent_audit_logs = []
     skill_counts = {}
     for (skills_str,) in projects:
         if skills_str:
@@ -2868,14 +3615,24 @@ def get_platform_analytics(
         total_projects=total_projects,
         approved_projects=approved_projects,
         pending_projects=pending_projects,
+        rejected_projects=rejected_projects,
+        unassigned_projects=unassigned_projects,
         total_students=total_students,
         total_companies=total_companies,
         total_supervisors=total_supervisors,
+        total_admins=total_admins,
+        inactive_users=inactive_users,
         total_applications=total_applications,
+        pending_applications=pending_applications,
+        academically_approved_applications=academically_approved_applications,
+        rejected_applications=rejected_applications,
         total_reports=total_reports,
         pending_reports=pending_reports,
         approved_reports=approved_reports,
-        top_skills=top_skills_list
+        needs_changes_reports=needs_changes_reports,
+        rejected_reports=rejected_reports,
+        top_skills=top_skills_list,
+        recent_audit_logs=[schemas.AuditLogResponse.model_validate(item) for item in recent_audit_logs],
     )
 
 
@@ -2901,17 +3658,23 @@ def get_user_or_404(user_id: int, db: Session) -> models.User:
 def admin_list_users(
     response: Response,
     role: Optional[str] = None,
+    is_active: Optional[bool] = None,
     q: Optional[str] = Query(None, max_length=120),
     limit: int = Query(50, ge=1, le=PAGE_MAX_LIMIT),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     admin: models.User = Depends(require_admin)
 ):
-    """قائمة المستخدمين مع البحث بالاسم/البريد والفلترة بالدور والتقسيم"""
+    """قائمة المستخدمين مع البحث بالاسم/البريد والفلترة بالدور وحالة التفعيل والتقسيم"""
     query = db.query(models.User)
     if role:
         r = role.strip().lower()
         query = query.filter(models.User.role.in_(list(COMPANY_ROLES)) if r in COMPANY_ROLES else models.User.role == r)
+    if is_active is not None:
+        if is_active:
+            query = query.filter(models.User.is_active.isnot(False))
+        else:
+            query = query.filter(models.User.is_active.is_(False))
     if q and q.strip():
         like = f"%{q.strip().lower()}%"
         query = query.filter(or_(sa_func.lower(models.User.full_name).like(like), sa_func.lower(models.User.email).like(like)))
@@ -2943,6 +3706,16 @@ def admin_create_user(
         db.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="البريد الإلكتروني مسجل مسبقاً لمستخدم آخر")
     db.refresh(user)
+    record_audit_log(
+        db,
+        actor=admin,
+        action="user_created",
+        target_type="user",
+        target_id=user.id,
+        target_label=f"{user.full_name} ({user.email})",
+        details_before=None,
+        details_after={"role": user.role, "is_active": True},
+    )
     return format_user_item(user)
 
 
@@ -2954,16 +3727,45 @@ def admin_update_user(
     db: Session = Depends(get_db),
     admin: models.User = Depends(require_admin)
 ):
-    """تعطيل أو تفعيل حساب؛ التعطيل يُبطل كل توكنات الحساب"""
-    user = get_user_or_404(user_id, db)
-    if user.id == admin.id:
+    """تعطيل أو تفعيل حساب؛ التعطيل يُبطل كل توكنات الحساب تحت قفل الصف"""
+    if user_id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="لا يمكنك تعطيل أو حذف حسابك الخاص")
-    if user.is_active != payload.is_active:
+    user = lock_user_for_update(user_id, db)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المستخدم غير موجود")
+    if (
+        not payload.is_active
+        and _normalized_role(user) == "admin"
+        and db.query(models.User).filter(models.User.role == "admin", models.User.is_active.isnot(False)).count() <= 1
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="لا يمكن تعطيل آخر حساب أدمن نشط في المنصة")
+    prev_active = user.is_active is not False
+    if prev_active != payload.is_active:
         user.is_active = payload.is_active
         if not payload.is_active:
             user.token_version = (user.token_version or 0) + 1
         db.commit()
         db.refresh(user)
+        record_audit_log(
+            db,
+            actor=admin,
+            action="user_status_changed",
+            target_type="user",
+            target_id=user.id,
+            target_label=f"{user.full_name} ({user.email})",
+            details_before={"is_active": prev_active, "role": user.role},
+            details_after={"is_active": payload.is_active, "role": user.role},
+        )
+        if payload.is_active:
+            create_notification(
+                db=db,
+                user_id=user.id,
+                title="تم تفعيل حسابك ✅",
+                message="قامت إدارة المنصة بتفعيل حسابك ويمكنك الآن تسجيل الدخول والوصول إلى لوحتك.",
+                link=home_link(user.id, db),
+                title_en="Your account has been activated ✅",
+                message_en="Platform administration activated your account. You can now sign in and access your workspace.",
+            )
     return format_user_item(user)
 
 
@@ -2975,11 +3777,23 @@ def admin_reset_password(
     db: Session = Depends(get_db),
     admin: models.User = Depends(require_admin)
 ):
-    """تعيين كلمة مرور جديدة لمستخدم وإبطال جلساته الحالية"""
-    user = get_user_or_404(user_id, db)
+    """تعيين كلمة مرور جديدة لمستخدم وإبطال جلساته الحالية تحت قفل الصف"""
+    user = lock_user_for_update(user_id, db)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المستخدم غير موجود")
     user.password_hash = utils.hash_password(payload.new_password)
     user.token_version = (user.token_version or 0) + 1
     db.commit()
+    record_audit_log(
+        db,
+        actor=admin,
+        action="user_password_reset",
+        target_type="user",
+        target_id=user.id,
+        target_label=f"{user.full_name} ({user.email})",
+        details_before={"token_version": max(0, (user.token_version or 1) - 1)},
+        details_after={"token_version": user.token_version},
+    )
     return {"message": i18n.tr("تم تحديث كلمة المرور بنجاح")}
 
 
@@ -2995,6 +3809,12 @@ def admin_delete_user(
     user = get_user_or_404(user_id, db)
     if user.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="لا يمكنك تعطيل أو حذف حسابك الخاص")
+    if (
+        _normalized_role(user) == "admin"
+        and user.is_active is not False
+        and db.query(models.User).filter(models.User.role == "admin", models.User.is_active.isnot(False)).count() <= 1
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="لا يمكن حذف آخر حساب أدمن نشط في المنصة")
     profile = db.query(models.StudentProfile).filter(models.StudentProfile.user_id == user.id).first()
     cv_key = profile.cv_key if (profile and profile.cv_key) else None
     report_keys = [
@@ -3005,9 +3825,22 @@ def admin_delete_user(
         if row[0]
     ]
     keys_to_delete = [cv_key, *report_keys]
+    deleted_user_label = f"{user.full_name} ({user.email})"
+    deleted_user_role = user.role
 
     try:
         db.query(models.User).filter(models.User.id == user.id).delete(synchronize_session=False)
+        record_audit_log(
+            db,
+            actor=admin,
+            action="user_deleted",
+            target_type="user",
+            target_id=user_id,
+            target_label=deleted_user_label,
+            details_before={"role": deleted_user_role},
+            details_after=None,
+            commit=False,
+        )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -3019,6 +3852,163 @@ def admin_delete_user(
 
     delete_storage_keys_best_effort(keys_to_delete)
     return None
+
+
+@app.get("/admin/supervisors", response_model=List[schemas.AdminSupervisorSummary])
+@app.get("/api/admin/supervisors", response_model=List[schemas.AdminSupervisorSummary])
+def admin_list_supervisors(
+    response: Response,
+    is_active: Optional[bool] = None,
+    q: Optional[str] = Query(None, max_length=120),
+    limit: int = Query(50, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    """دليل المشرفين الأكاديميين للأدمن مع عبء الإشراف والمشاريع المسندة"""
+    query = db.query(models.User).filter(sa_func.lower(models.User.role) == "supervisor")
+    if is_active is not None:
+        if is_active:
+            query = query.filter(models.User.is_active.isnot(False))
+        else:
+            query = query.filter(models.User.is_active.is_(False))
+    if q and q.strip():
+        like = f"%{q.strip().lower()}%"
+        query = query.filter(or_(sa_func.lower(models.User.full_name).like(like), sa_func.lower(models.User.email).like(like)))
+
+    response.headers["X-Total-Count"] = str(query.count())
+    supervisors = query.order_by(models.User.id.desc()).offset(offset).limit(limit).all()
+    if not supervisors:
+        return []
+
+    sup_ids = [s.id for s in supervisors]
+    assigned_projects = (
+        db.query(models.Project)
+        .filter(models.Project.supervisor_id.in_(sup_ids))
+        .order_by(models.Project.id.desc())
+        .all()
+    )
+    proj_ids = [p.id for p in assigned_projects]
+
+    accepted_counts = dict(
+        db.query(models.Application.project_id, sa_func.count(models.Application.id))
+        .filter(
+            models.Application.project_id.in_(proj_ids),
+            models.Application.status.in_(APPROVED_MEMBER_STATUSES),
+        )
+        .group_by(models.Application.project_id)
+        .all()
+    ) if proj_ids else {}
+
+    pending_report_counts = dict(
+        db.query(models.Report.project_id, sa_func.count(models.Report.id))
+        .filter(
+            models.Report.project_id.in_(proj_ids),
+            models.Report.status == "pending",
+        )
+        .group_by(models.Report.project_id)
+        .all()
+    ) if proj_ids else {}
+
+    projects_by_sup = {sid: [] for sid in sup_ids}
+    for proj in assigned_projects:
+        projects_by_sup.setdefault(proj.supervisor_id, []).append(proj)
+
+    results = []
+    for sup in supervisors:
+        projs = projects_by_sup.get(sup.id, [])
+        briefs = [
+            schemas.AdminSupervisorProjectBrief(
+                id=p.id,
+                title=p.title,
+                status=p.status or "pending",
+                company_name=p.company_name,
+                max_members=p.max_members or 4,
+                accepted_students_count=accepted_counts.get(p.id, 0),
+                created_at=p.created_at,
+            )
+            for p in projs
+        ]
+        results.append(
+            schemas.AdminSupervisorSummary(
+                id=sup.id,
+                full_name=sup.full_name,
+                email=sup.email,
+                phone=sup.phone,
+                skills=sup.skills or "",
+                is_active=sup.is_active is not False,
+                created_at=sup.created_at,
+                assigned_projects_count=len(projs),
+                pending_projects_count=sum(1 for p in projs if (p.status or "pending") == "pending"),
+                approved_projects_count=sum(1 for p in projs if p.status == "approved"),
+                rejected_projects_count=sum(1 for p in projs if p.status == "rejected"),
+                active_students_count=sum(accepted_counts.get(p.id, 0) for p in projs),
+                pending_reports_count=sum(pending_report_counts.get(p.id, 0) for p in projs),
+                assigned_projects=briefs,
+            )
+        )
+    return results
+
+
+@app.get("/admin/supervisors/{supervisor_id}/projects", response_model=List[schemas.ProjectResponse])
+@app.get("/api/admin/supervisors/{supervisor_id}/projects", response_model=List[schemas.ProjectResponse])
+def admin_get_supervisor_projects(
+    supervisor_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    """جلب جميع المشاريع المسندة لمشرف أكاديمي محدد (للأدمن فقط)"""
+    sup = get_user_or_404(supervisor_id, db)
+    if _normalized_role(sup) != "supervisor":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="المستخدم المحدد ليس مشرفاً أكاديمياً"
+        )
+    projects = (
+        db.query(models.Project)
+        .filter(models.Project.supervisor_id == sup.id)
+        .order_by(models.Project.id.desc())
+        .all()
+    )
+    return format_projects(projects, db, viewer=admin)
+
+
+@app.get("/admin/audit-logs", response_model=List[schemas.AuditLogResponse])
+@app.get("/api/admin/audit-logs", response_model=List[schemas.AuditLogResponse])
+def admin_list_audit_logs(
+    response: Response,
+    action: Optional[str] = None,
+    target_type: Optional[str] = None,
+    q: Optional[str] = Query(None, max_length=120),
+    limit: int = Query(50, ge=1, le=PAGE_MAX_LIMIT),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    """سجل العمليات والتدقيق الإداري الدائم للأدمن فقط"""
+    query = db.query(models.AuditLog)
+    if action and action.strip():
+        query = query.filter(sa_func.lower(models.AuditLog.action) == action.strip().lower())
+    if target_type and target_type.strip():
+        query = query.filter(sa_func.lower(models.AuditLog.target_type) == target_type.strip().lower())
+    if q and q.strip():
+        like = f"%{q.strip().lower()}%"
+        query = query.filter(
+            or_(
+                sa_func.lower(models.AuditLog.action).like(like),
+                sa_func.lower(models.AuditLog.actor_name).like(like),
+                sa_func.lower(models.AuditLog.actor_email).like(like),
+                sa_func.lower(models.AuditLog.target_label).like(like),
+            )
+        )
+    response.headers["X-Total-Count"] = str(query.count())
+    rows = (
+        query.order_by(models.AuditLog.created_at.desc(), models.AuditLog.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [schemas.AuditLogResponse.model_validate(item) for item in rows]
 
 
 # ==========================================

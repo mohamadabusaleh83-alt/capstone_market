@@ -193,6 +193,13 @@ class ProjectSupervisorUpdate(ProjectOwnerUpdate):
     supervisor_feedback: Optional[str] = Field(default=None, max_length=5000)
 
 
+class ProjectSupervisorAssign(BaseModel):
+    """تعيين أو تغيير أو إزالة المشرف الأكاديمي للمشروع (للأدمن فقط)"""
+    model_config = ConfigDict(extra="forbid")
+
+    supervisor_id: Optional[int] = None
+
+
 class ProjectSeatsUpdate(BaseModel):
     """تحديد عدد مقاعد المشروع بواسطة المشرف الأكاديمي أو الأدمن فقط"""
     seats: int = Field(ge=1, le=MAX_MEMBERS_LIMIT)
@@ -264,6 +271,11 @@ class ProjectRecommendationResponse(ProjectResponse):
 class ProjectAnalysisRequest(BaseModel):
     description: str = Field(min_length=50, max_length=5000)
     language: Optional[str] = Field(default="ar", pattern="^(ar|en)$")
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def strip_description(cls, v):
+        return v.strip() if isinstance(v, str) else v
 
 
 class SkillExplanationItem(BaseModel):
@@ -432,14 +444,68 @@ class AnalyticsOverviewResponse(BaseModel):
     total_projects: int
     approved_projects: int
     pending_projects: int
+    rejected_projects: int = 0
+    unassigned_projects: int = 0
     total_students: int
     total_companies: int
     total_supervisors: int
+    total_admins: int = 0
+    inactive_users: int = 0
     total_applications: int
+    pending_applications: int = 0
+    academically_approved_applications: int = 0
+    rejected_applications: int = 0
     total_reports: int
     pending_reports: int
     approved_reports: int
+    needs_changes_reports: int = 0
+    rejected_reports: int = 0
     top_skills: List[TopSkillItem]
+    recent_audit_logs: List["AuditLogResponse"] = Field(default_factory=list)
+
+
+class AdminSupervisorProjectBrief(BaseModel):
+    id: int
+    title: str
+    status: str
+    company_name: Optional[str] = None
+    max_members: int = 4
+    accepted_students_count: int = 0
+    created_at: Optional[datetime] = None
+
+
+class AdminSupervisorSummary(BaseModel):
+    id: int
+    full_name: str
+    email: str
+    phone: Optional[str] = None
+    skills: Optional[str] = ""
+    is_active: bool = True
+    created_at: Optional[datetime] = None
+    assigned_projects_count: int = 0
+    pending_projects_count: int = 0
+    approved_projects_count: int = 0
+    rejected_projects_count: int = 0
+    active_students_count: int = 0
+    pending_reports_count: int = 0
+    assigned_projects: List[AdminSupervisorProjectBrief] = Field(default_factory=list)
+
+
+class AuditLogResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    actor_id: Optional[int] = None
+    actor_name: Optional[str] = None
+    actor_email: Optional[str] = None
+    actor_role: Optional[str] = None
+    action: str
+    target_type: str
+    target_id: Optional[int] = None
+    target_label: Optional[str] = None
+    details_before: Optional[str] = None
+    details_after: Optional[str] = None
+    created_at: Optional[datetime] = None
 
 
 # ==========================================

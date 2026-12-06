@@ -79,7 +79,8 @@ def test_edit_project_cannot_reduce_capacity_below_members(api):
     pid = api.make_project("company", max_members=2)
     api.make_member("student", pid)
     api.make_member("student2", pid)
-    r = api.call("company", "PUT", f"/projects/{pid}", json={"max_members": 1})
+    assert api.call("company", "PUT", f"/projects/{pid}", json={"max_members": 1}).status_code == 403
+    r = api.call("supervisor", "PUT", f"/projects/{pid}", json={"max_members": 1})
     assert r.status_code == 400, f"max_members reduced below current members -> {api.project(pid)}"
 
 
@@ -90,20 +91,23 @@ def test_api_alias_for_put_delete_exists(api):
 
 # ---------------- approval flow ----------------
 
-@pytest.mark.parametrize("target", ["approved", "rejected", "pending"])
+@pytest.mark.parametrize("target", ["approved", "rejected"])
 def test_supervisor_can_set_status(api, target):
-    pid = api.make_project("company", status="pending")
+    pid = api.make_project("company", status="pending", assign_supervisor=False)
+    assert api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": target, "feedback": "qa"}).status_code == 403
+    assert api.assign_supervisor(pid, "supervisor").status_code == 200
+    assert api.call("supervisor2", "PUT", f"/projects/{pid}/status", json={"status": target, "feedback": "qa"}).status_code == 403
     r = api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": target, "feedback": "qa"})
     assert r.status_code == 200 and r.json()["status"] == target
 
 
 def test_invalid_status_400(api):
-    pid = api.make_project("company", status="pending")
+    pid = api.make_project("company", status="pending", assign_supervisor=True)
     assert api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "hacked"}).status_code == 400
 
 
 def test_status_update_without_body_does_not_approve(api):
-    pid = api.make_project("company", status="pending")
+    pid = api.make_project("company", status="pending", assign_supervisor=True)
     api.call("supervisor", "PUT", f"/projects/{pid}/status")
     assert api.project(pid)["status"] == "pending", "PUT /status with empty body silently approves the project"
 
@@ -114,13 +118,19 @@ def test_owner_cannot_approve_own_project(api):
 
 
 def test_approval_assigns_approving_supervisor(api, ids):
-    pid = api.make_project("company", status="pending")
-    api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "approved"})
+    pid = api.make_project("company", status="pending", assign_supervisor=False)
+    assert api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "approved"}).status_code == 403
+    # Admin approval alone never sets supervisor_id to Admin
+    assert api.call("admin", "PUT", f"/projects/{pid}/status", json={"status": "approved"}).status_code == 200
+    assert api.project(pid)["supervisor_id"] is None
+    # Explicit Admin assignment sets supervisor_id cleanly
+    assert api.assign_supervisor(pid, "supervisor").status_code == 200
     assert api.project(pid)["supervisor_id"] == ids["supervisor"]
+    assert api.call("supervisor2", "GET", f"/projects/{pid}").json()["supervisor_feedback"] is None
 
 
 def test_approval_notifies_project_owner(api):
-    pid = api.make_project("company", status="pending")
+    pid = api.make_project("company", status="pending", assign_supervisor=True)
     before = {n["id"] for n in api.notifications("company")}
     api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "approved"})
     new = [n for n in api.notifications("company") if n["id"] not in before]
@@ -130,9 +140,10 @@ def test_approval_notifies_project_owner(api):
 def test_rejecting_project_with_members_handles_applications(api):
     pid = api.make_project("company")
     api.make_member("student", pid)
-    api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "rejected"})
+    r = api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "rejected"})
+    assert r.status_code == 400
     my = api.call("student", "GET", "/projects/my").json()
-    assert not my or my["id"] != pid
+    assert my and my["id"] == pid
 
 
 # ---------------- visibility ----------------
@@ -206,10 +217,17 @@ def test_delete_cascades(api):
     api.make_member("student", pid)
     api.make_report("student", pid)
     api.call("company", "POST", f"/projects/{pid}/messages", json={"text": "hi"})
-    assert api.call("company", "DELETE", f"/projects/{pid}").status_code == 204
+    # P2-01: owner cannot delete approved project with protected activity; unrelated supervisor blocked (403)
+    assert api.call("company", "DELETE", f"/projects/{pid}").status_code == 400
+    assert api.call("supervisor2", "DELETE", f"/projects/{pid}").status_code == 403
+    # Assigned supervisor can delete active project, cascading reports & applications
+    assert api.call("supervisor", "DELETE", f"/projects/{pid}").status_code == 204
     assert api.call("anon", "GET", f"/projects/{pid}").status_code == 404
     assert all(r["project_id"] != pid for r in api.call("admin", "GET", "/reports/").json())
     assert all(a["project_id"] != pid for a in api.call("admin", "GET", "/applications/").json())
+    # Unused approved project can still be deleted cleanly by its owner
+    clean_pid = api.make_project("company")
+    assert api.call("company", "DELETE", f"/projects/{clean_pid}").status_code == 204
 
 
 def test_delete_missing_404(api):
@@ -220,6 +238,7 @@ def test_supervisor_can_hard_delete_project(api):
     pid = api.make_project("company")
     api.make_member("student", pid)
     api.make_report("student", pid)
+    assert api.call("supervisor2", "DELETE", f"/projects/{pid}").status_code == 403
     assert api.call("supervisor", "DELETE", f"/projects/{pid}").status_code == 204
     assert api.call("anon", "GET", f"/projects/{pid}").status_code == 404
 

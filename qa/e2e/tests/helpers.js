@@ -10,6 +10,7 @@ export const USERS = {
   company: 'qa_company@test.local',
   company2: 'qa_company2@test.local',
   supervisor: 'qa_supervisor@test.local',
+  supervisor2: 'qa_supervisor2@test.local',
   admin: 'qa_admin@test.local',
 };
 
@@ -60,12 +61,24 @@ export async function openAs(page, request, role, route, { lang = 'ar', theme = 
     if (sess) {
       localStorage.setItem('token', sess.token);
       localStorage.setItem('app_user_role', JSON.stringify(sess.user));
+      if (skipOnboarding) {
+        localStorage.setItem(`has_seen_onboarding_guide_${sess.user.id}`, 'true');
+      }
     }
     if (skipOnboarding) sessionStorage.setItem('skip_student_onboarding', 'true');
   }, { sess, lang, theme, skipOnboarding });
   await page.goto(route);
   await settle(page);
   return sess;
+}
+
+export async function dismissOnboarding(page) {
+  await page.waitForTimeout(700);
+  const dialog = page.locator('[aria-labelledby="onboarding-guide-title"]');
+  if (await dialog.isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+  }
 }
 
 export async function settle(page, ms = 900) {

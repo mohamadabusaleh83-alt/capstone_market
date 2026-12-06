@@ -57,5 +57,6 @@ backend/uploads/
 # Database dumps & migration backups
 backups/
 *.sql
+!backend/migrations/*.sql
 
 .neon

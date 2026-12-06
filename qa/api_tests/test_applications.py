@@ -59,9 +59,11 @@ def test_seat_counters_follow_status(api):
     assert seats(api, pid) == (0, 2)
     a = api.make_application("student", pid)
     assert seats(api, pid) == (0, 2), "applying alone should not consume a seat"
-    api.set_app_status("company", a, "accepted")
-    assert seats(api, pid) == (1, 1), "company nomination should reserve a seat"
-    api.set_app_status("company", a, "rejected")
+    assert api.set_app_status("company", a, "accepted").status_code == 403
+    assert seats(api, pid) == (0, 2)
+    assert api.set_app_status("supervisor", a, "academically_approved").status_code == 200
+    assert seats(api, pid) == (1, 1), "academic approval should reserve a seat"
+    assert api.set_app_status("supervisor", a, "rejected").status_code == 200
     assert seats(api, pid) == (0, 2), "rejection should free the seat"
 
 
@@ -69,8 +71,9 @@ def test_company_cannot_nominate_beyond_capacity(api):
     pid = api.make_project("company", max_members=1)
     a1 = api.make_application("student", pid)
     a2 = api.make_application("student2", pid)
-    assert api.set_app_status("company", a1, "accepted").status_code == 200
-    assert api.set_app_status("company", a2, "accepted").status_code == 400
+    assert api.set_app_status("company", a1, "accepted").status_code == 403
+    assert api.set_app_status("supervisor", a1, "academically_approved").status_code == 200
+    assert api.set_app_status("supervisor", a2, "academically_approved").status_code == 400
 
 
 def test_supervisor_cannot_approve_beyond_capacity(api):
@@ -128,37 +131,37 @@ def test_other_company_cannot_change_status(api):
 def test_invalid_status_400(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    assert api.set_app_status("company", a, "bogus").status_code == 400
+    assert api.set_app_status("supervisor", a, "bogus").status_code == 400
 
 
 def test_missing_status_400(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    assert api.call("company", "PUT", f"/applications/{a}/status", json={}).status_code in (400, 422)
+    assert api.call("supervisor", "PUT", f"/applications/{a}/status", json={}).status_code in (400, 422)
 
 
 def test_status_unknown_application_404(api):
-    assert api.set_app_status("company", 99999999, "rejected").status_code == 404
+    assert api.set_app_status("supervisor", 99999999, "rejected").status_code == 404
 
 
 def test_rejected_application_cannot_be_reaccepted_by_company_after_supervisor_rejects(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    api.set_app_status("company", a, "accepted")
-    api.set_app_status("supervisor", a, "rejected")
+    assert api.set_app_status("supervisor", a, "rejected").status_code == 200
     r = api.set_app_status("company", a, "accepted")
-    assert r.status_code == 400, "company can overturn a supervisor rejection"
+    assert r.status_code == 403, "company must never manage or reaccept student applications"
 
 
 def test_supervisor_approval_auto_approves_pending_project(api):
-    pid = api.make_project("company", status="rejected")
-    # application created while project briefly approved
-    api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "approved"})
+    pid = api.make_project("company")  # starts approved & assigned to supervisor
     a = api.make_application("student", pid)
-    api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "rejected"})
-    api.set_app_status("supervisor", a, "academically_approved")
-    assert api.project(pid)["status"] == "rejected", \
-        "approving one application silently flips a rejected project back to approved"
+    # Unused approved project reverts to pending when owner edits content
+    assert api.call("company", "PUT", f"/projects/{pid}", json={"title": "Edited pending title"}).status_code == 200
+    assert api.project(pid)["status"] == "pending"
+    r = api.set_app_status("supervisor", a, "academically_approved")
+    assert r.status_code == 400
+    assert api.project(pid)["status"] == "pending", \
+        "approving one application silently flips a pending project back to approved"
 
 
 def test_application_list_isolation(api, ids):
@@ -171,23 +174,22 @@ def test_application_list_isolation(api, ids):
 
 
 def test_application_exposes_student_profile_fields(api):
-    """ApplicationResponse has student_major/bio/portfolio but format_application_item reads them off User
-    (which has no such attributes) so they are always null."""
+    """ApplicationResponse exposes student_major/bio/portfolio to assigned supervisor (not companies)."""
     api.call("student", "PUT", "/users/me/profile", json={"major": "QA CS", "bio": "qa bio"})
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    row = [x for x in api.call("company", "GET", "/applications/").json() if x["id"] == a][0]
+    assert api.call("company", "GET", "/applications/").json() == []
+    row = [x for x in api.call("supervisor", "GET", "/applications/").json() if x["id"] == a][0]
     assert row["student_major"] == "QA CS" and row["student_bio"] == "qa bio", row
 
 
-# ---------------- Phase 1 step A: academic approval path ----------------
+# ---------------- Phase 1 + Phase 2 academic approval path ----------------
 
 def test_company_project_requires_nomination_before_academic_approval(api):
     pid = api.make_project("company")
     a = api.make_application("student", pid)
-    r = api.set_app_status("supervisor", a, "academically_approved")
-    assert r.status_code == 400, f"supervisor skipped the company nomination ({r.status_code})"
-    api.set_app_status("company", a, "accepted")
+    assert api.set_app_status("company", a, "accepted").status_code == 403
+    assert api.set_app_status("supervisor2", a, "academically_approved").status_code == 403
     assert api.set_app_status("supervisor", a, "academically_approved").status_code == 200
 
 
@@ -199,10 +201,15 @@ def test_supervisor_project_allows_direct_academic_approval(api):
 
 
 def test_supervisor_cannot_manage_project_assigned_to_another(api):
-    pid = api.make_project("company", status="pending")
-    api.call("admin", "PUT", f"/projects/{pid}/status", json={"status": "approved"})   # admin is assigned
+    pid = api.make_project("company", status="pending", assign_supervisor=False)
+    assert api.call("admin", "PUT", f"/projects/{pid}/status", json={"status": "approved"}).status_code == 200
+    assert api.project(pid)["supervisor_id"] is None  # Admin is never stored as supervisor_id
     a = api.make_application("student", pid)
     api.set_app_status("company", a, "accepted")
+    # Unassigned supervisor cannot manage unassigned project
     assert api.set_app_status("supervisor", a, "academically_approved").status_code == 403
     assert api.call("supervisor", "PUT", f"/projects/{pid}/status", json={"status": "rejected"}).status_code == 403
-    assert api.set_app_status("admin", a, "academically_approved").status_code == 200
+    # Explicitly assign supervisor2 -> supervisor A cannot manage supervisor B's project
+    assert api.assign_supervisor(pid, "supervisor2").status_code == 200
+    assert api.set_app_status("supervisor", a, "academically_approved").status_code == 403
+    assert api.set_app_status("supervisor2", a, "academically_approved").status_code == 200

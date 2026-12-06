@@ -58,6 +58,30 @@ def get_supervisor_auth():
     return {"Authorization": f"Bearer {login_res.json()['access_token']}"}
 
 
+def get_admin_auth_and_sup_id():
+    """الحصول على توكن الأدمن ومعرف المشرف الرسمي لإسناد المشاريع"""
+    db = SessionLocal()
+    try:
+        sup = db.query(models.User).filter(models.User.email == "omarie@qou.edu").first()
+        sup_id = sup.id
+        adm = db.query(models.User).filter(models.User.email == "admin_p6_test@qou.edu").first()
+        if not adm:
+            adm = models.User(
+                full_name="مدير منصة الاختبار",
+                email="admin_p6_test@qou.edu",
+                password_hash=utils.hash_password("Admin@2026!"),
+                role="admin",
+                is_active=True,
+            )
+            db.add(adm)
+            db.commit()
+            db.refresh(adm)
+        adm_token = utils.create_access_token({"sub": str(adm.id), "user_id": adm.id, "email": adm.email, "role": "admin", "tv": adm.token_version or 0})
+        return {"Authorization": f"Bearer {adm_token}"}, sup_id
+    finally:
+        db.close()
+
+
 def test_phase6_complete_multi_role_integrated_journey():
     """
     اختبار المسار التكاملي الشامل للمرحلة السادسة (Phase 6):
@@ -117,8 +141,16 @@ def test_phase6_complete_multi_role_integrated_journey():
     assert comp_self_appr.status_code == 403
 
     # =========================================================================
-    # 2. رحلة المشرف (Supervisor): المراجعة والاعتماد الأكاديمي
+    # 2. إسناد المشرف من الإدارة ثم المراجعة والاعتماد الأكاديمي
     # =========================================================================
+    admin_headers, sup_id = get_admin_auth_and_sup_id()
+    assign_proj = client.put(
+        f"/projects/{proj_id}/supervisor",
+        json={"supervisor_id": sup_id},
+        headers=admin_headers,
+    )
+    assert assign_proj.status_code == 200, assign_proj.text
+
     # المشرف يراجع المشاريع المعلقة ويعتمد المشروع ويحدد 2 مقاعد
     sup_appr = client.put(f"/projects/{proj_id}/status", json={
         "status": "approved",

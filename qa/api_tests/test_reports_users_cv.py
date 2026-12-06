@@ -200,13 +200,26 @@ def test_cv_not_publicly_downloadable(api, ids, client):
     assert client.get("/files/not-a-valid-token").status_code == 404
 
 
-def test_cv_visible_to_supervisor_and_applied_company(api, ids):
-    upload(api, "student", "cv.pdf", b"%PDF-1.4\n")
-    assert api.call("supervisor", "GET", f"/users/{ids['student']}/cv").status_code == 200
+def test_cv_visible_to_supervisor_and_applied_company(api, client):
+    import uuid as _uuid
+    email = f"qa_cv_{_uuid.uuid4().hex[:8]}@example.com"
+    reg = client.post("/users/", json={"full_name": "QA CV Student", "email": email, "password": "StrongPass#1", "role": "student"})
+    assert reg.status_code == 201, reg.text
+    sid = reg.json()["id"]
+    tok = client.post("/login", data={"username": email, "password": "StrongPass#1"}).json()["access_token"]
+    shdr = {"Authorization": f"Bearer {tok}"}
+    up = client.post("/users/me/cv-upload", files={"file": ("cv.pdf", io.BytesIO(b"%PDF-1.4\n"), "application/pdf")}, headers=shdr)
+    assert up.status_code == 200
+    # Unrelated supervisors and companies cannot access student's CV
+    assert api.call("supervisor", "GET", f"/users/{sid}/cv").status_code == 403
+    assert api.call("supervisor2", "GET", f"/users/{sid}/cv").status_code == 403
+    assert api.call("company", "GET", f"/users/{sid}/cv").status_code == 403
     pid = api.make_project("company")
-    api.make_application("student", pid)
-    assert api.call("company", "GET", f"/users/{ids['student']}/cv").status_code == 200
-    rows = [a for a in api.call("company", "GET", "/applications/").json() if a["project_id"] == pid]
+    assert client.post("/applications/", json={"project_id": pid}, headers=shdr).status_code == 201
+    assert api.call("supervisor", "GET", f"/users/{sid}/cv").status_code == 200
+    assert api.call("supervisor2", "GET", f"/users/{sid}/cv").status_code == 403
+    assert api.call("company", "GET", f"/users/{sid}/cv").status_code == 403
+    rows = [a for a in api.call("supervisor", "GET", "/applications/").json() if a["project_id"] == pid]
     assert rows and rows[0]["student_has_cv"] is True
 
 
@@ -241,6 +254,7 @@ def test_report_file_upload_link_and_permissions(api, client):
         assert res.status_code == 200, (role, res.status_code)
     link = api.call("student", "GET", f"/reports/{rep}/file").json()["url"]
     assert client.get(link).content.startswith(b"%PDF-")
+    assert api.call("supervisor2", "GET", f"/reports/{rep}/file").status_code == 403
     assert api.call("company2", "GET", f"/reports/{rep}/file").status_code == 403
     assert api.call("anon", "GET", f"/reports/{rep}/file").status_code == 401
 

@@ -18,7 +18,7 @@ const PAGES = {
   supervisor: ['/dashboard', '/supervisor', '/supervisor/reviews', '/manage/projects', '/manage/students',
     '/manage/companies', '/manage/collaborations', '/teams', '/supervisor/reports', '/manage/logs', '/projects',
     '/notifications', '/profile', '/settings'],
-  admin: ['/dashboard', '/admin/users', '/supervisor', '/manage/projects', '/manage/students', '/manage/companies',
+  admin: ['/dashboard', '/admin/supervisors', '/admin/users', '/supervisor', '/manage/projects', '/manage/students', '/manage/companies',
     '/manage/collaborations', '/teams', '/supervisor/reports', '/manage/logs', '/projects', '/notifications', '/profile',
     '/settings'],
 };
