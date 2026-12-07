@@ -12,11 +12,10 @@ services:
         value: 3.14.0
       - key: ENVIRONMENT
         value: production
-      # After manually running backend/migrations/002_phase2_ai_analysis_and_indexes.sql followed by
-      # backend/migrations/003_phase2_admin_audit_logs.sql, set ENABLE_STARTUP_DDL=false in Render
-      # Dashboard to skip startup DDL and run read-only schema checks.
+      # Migrations 002 and 003 have been applied and verified on production PostgreSQL;
+      # startup DDL is disabled so boot runs read-only verify_required_schema() checks only.
       - key: ENABLE_STARTUP_DDL
-        value: "true"
+        value: "false"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
